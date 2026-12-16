@@ -14,6 +14,7 @@ import ExportReports from './pages/teacher/ExportReports';
 import Settings from './pages/teacher/Settings';
 
 import StudentAttend from './pages/public/StudentAttend';
+import StudentCodeEntry from './pages/public/StudentCodeEntry';
 
 const App = () => {
   return (
@@ -21,6 +22,7 @@ const App = () => {
       <BrowserRouter>
         <Toaster position="top-right" toastOptions={{ duration: 3500 }} />
         <Routes>
+          <Route path="/attend" element={<StudentCodeEntry />} />
           <Route path="/attend/:sessionId" element={<StudentAttend />} />
           <Route path="/login" element={<Login />} />
           <Route

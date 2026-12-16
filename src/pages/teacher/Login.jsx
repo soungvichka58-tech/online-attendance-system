@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { GraduationCap, Lock, Mail, User, Users, ArrowRight } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import toast from 'react-hot-toast';
@@ -201,16 +201,22 @@ const Login = () => {
             </button>
           </form>
 
-          <div className="mt-6 pt-6 border-t border-slate-100 text-center">
+          <div className="mt-6 pt-6 border-t border-slate-100 text-center space-y-2">
             <button
               type="button"
               onClick={() => setIsRegistering(!isRegistering)}
-              className="text-sm font-medium text-indigo-600 hover:text-indigo-800"
+              className="text-sm font-medium text-indigo-600 hover:text-indigo-800 block w-full"
             >
               {isRegistering
                 ? 'Already have an account? Sign in'
                 : 'Need a teacher account? Register here'}
             </button>
+            <Link
+              to="/attend"
+              className="text-xs font-medium text-slate-500 hover:text-indigo-600 inline-block"
+            >
+              Student checking in with a 6-character Session Code? Go to Student Portal →
+            </Link>
           </div>
         </div>
       </div>

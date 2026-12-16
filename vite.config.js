@@ -1,14 +1,37 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { attendFlowLocalApiPlugin } from './server/localApiPlugin.js';
 
-// In development the website calls the local platform through this proxy, so sign-in
-// cookies are same-origin. Production builds call VITE_API_URL directly.
+// By default, Vite runs the built-in local AttendFlow API & WebSocket server
+// (persisted in .data/attendflow.json) so `npm run dev` works out of the box
+// with zero external backend required.
+// Set DEV_API_PROXY (e.g. http://localhost:8080) to proxy to an external platform backend instead.
+const externalApiTarget = process.env.DEV_API_PROXY || '';
+const externalWsTarget =
+  process.env.DEV_WS_PROXY ||
+  (externalApiTarget ? externalApiTarget.replace(/^http/, 'ws') : '');
+
 export default defineConfig({
-  plugins: [react()],
-  server: {
-    proxy: {
-      '/api': { target: process.env.DEV_API_PROXY || 'http://localhost:8080', changeOrigin: true },
-      '/ws': { target: process.env.DEV_WS_PROXY || 'ws://localhost:8081', ws: true, changeOrigin: true },
-    },
-  },
+  plugins: [
+    react(),
+    ...(!externalApiTarget ? [attendFlowLocalApiPlugin()] : []),
+  ],
+  ...(externalApiTarget
+    ? {
+        server: {
+          proxy: {
+            '/api': {
+              target: externalApiTarget,
+              changeOrigin: true,
+              cookieDomainRewrite: '',
+            },
+            '/ws': {
+              target: externalWsTarget,
+              ws: true,
+              changeOrigin: true,
+            },
+          },
+        },
+      }
+    : {}),
 });

@@ -18,8 +18,8 @@ import toast from 'react-hot-toast';
 const navItems = [
   { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/sessions', label: 'Attendance Sessions', icon: CalendarClock },
-  { to: '/sessions/new', label: 'Create Session', icon: PlusCircle },
-  { to: '/records', label: 'Attendance Records', icon: ClipboardList },
+  { to: '/sessions/new', label: 'Create Sessions', icon: PlusCircle },
+  { to: '/records', label: 'Week / Month Sheet', icon: ClipboardList },
   { to: '/export', label: 'Export Reports', icon: FileSpreadsheet },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
@@ -82,7 +82,7 @@ const Navbar = () => {
       {mobileOpen && (
         <div className="lg:hidden fixed inset-0 z-40 flex">
           <div
-            className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs"
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm"
             onClick={() => setMobileOpen(false)}
           />
           <div className="relative w-72 max-w-xs bg-white h-full flex flex-col justify-between z-50 shadow-xl">

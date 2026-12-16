@@ -1,9 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import * as XLSX from 'xlsx';
-import { parseRosterRows, parseRosterFile, normalizeStudentId, isValidStudentId, compareRoster, rosterToMap, rosterFromMap, listNameFromFilename, MAX_ROSTER_SIZE } from '../src/utils/roster.js';
+import { parseRosterRows, parseRosterFile, normalizeStudentId, isValidStudentId, compareRoster, rosterToMap, rosterFromMap, listNameFromFilename, sortStudents, sortAttendanceRecords, MAX_ROSTER_SIZE } from '../src/utils/roster.js';
 import { validateLocationSettings, distanceInMeters, checkStudentLocation, getCurrentPosition } from '../src/utils/location.js';
 import { buildSessionRestrictions, locationSettingsFromSession } from '../src/utils/sessionRestrictions.js';
+import { buildOrderedAttendanceRows, generateAttendanceCSV, generatePeriodAttendanceCSV } from '../src/utils/exportExcel.js';
+import { formatDateOnly, getMonthBounds, getWeekBounds, isWithinBounds } from '../src/utils/dateUtils.js';
+import { DEFAULT_CLASS_STUDENTS } from '../src/data/defaultClassRoster.js';
+import { generateQrMatrix } from '../src/utils/qrCode.js';
+import { createLocalApiHandler } from '../server/localApiPlugin.js';
 
 const header = ['Student ID', 'Full Name'];
 const classroom = { requiresLocation: true, latitude: 11.5564, longitude: 104.9282, radiusMeters: 100 };
@@ -160,5 +169,496 @@ test('requests fresh high-accuracy location and explains permission, timeout and
     else delete globalThis.navigator;
     if (secureDescriptor) Object.defineProperty(globalThis, 'isSecureContext', secureDescriptor);
     else delete globalThis.isSecureContext;
+  }
+});
+
+test('sorts class members alphabetically by name, ID, group, or original list order', () => {
+  const roster = [
+    { studentId: 'E10', studentName: 'Zara Sok', group: 'B' },
+    { studentId: 'E02', studentName: 'An Thearayuk', group: 'A' },
+    { studentId: 'E01', studentName: 'Chab Somao', group: 'A' },
+  ];
+  assert.deepEqual(sortStudents(roster, 'name').map((s) => s.studentName), [
+    'An Thearayuk',
+    'Chab Somao',
+    'Zara Sok',
+  ]);
+  assert.deepEqual(sortStudents(roster, 'id').map((s) => s.studentId), ['E01', 'E02', 'E10']);
+  assert.deepEqual(sortStudents(roster, 'group').map((s) => s.studentName), [
+    'An Thearayuk',
+    'Chab Somao',
+    'Zara Sok',
+  ]);
+  assert.deepEqual(sortStudents(roster, 'list').map((s) => s.studentId), ['E10', 'E02', 'E01']);
+});
+
+test('parses ID and Noms header and verifies the 32-student default class roster', () => {
+  const parsed = parseRosterRows([
+    ['ID', 'Noms'],
+    ['e20240435', 'PAO SOPOREAP'],
+    ['e20240672', 'SOUNG VICHKA'],
+    ['e20241358', 'YEM SIVELENG'],
+  ]);
+  assert.deepEqual(parsed, [
+    { studentId: 'E20240435', studentName: 'PAO SOPOREAP' },
+    { studentId: 'E20240672', studentName: 'SOUNG VICHKA' },
+    { studentId: 'E20241358', studentName: 'YEM SIVELENG' },
+  ]);
+  assert.equal(DEFAULT_CLASS_STUDENTS.length, 32);
+  assert.deepEqual(
+    sortStudents(DEFAULT_CLASS_STUDENTS, 'name').map((s) => s.studentId),
+    DEFAULT_CLASS_STUDENTS.map((s) => s.studentId)
+  );
+});
+
+test('generates simple 6-column CSV with Present, Present (manual), and Not checked in', () => {
+  const roster = [
+    { studentId: 'E20241358', studentName: 'YEM SIVELENG' },
+    { studentId: 'E20241406', studentName: 'An Thearayuk' },
+    { studentId: 'E20230366', studentName: 'CHOUP BUNTREE' },
+    { studentId: 'E20241299', studentName: 'DAM PECH' },
+  ];
+  const records = [
+    {
+      studentId: 'e20241406',
+      studentName: 'An Thearayuk',
+      submittedAt: new Date(2026, 11, 16, 8, 15, 5),
+      distanceMeters: 4.2,
+      manual: false,
+    },
+    {
+      studentId: 'E20241299',
+      studentName: 'DAM PECH',
+      submittedAt: new Date(2026, 11, 16, 8, 20, 0),
+      manual: true,
+    },
+  ];
+  const session = { title: 'Discrete Mathematics', className: 'I3-GIC' };
+
+  const ordered = buildOrderedAttendanceRows(session, records, {
+    rosterStudents: roster,
+    sortBy: 'name',
+  });
+  assert.deepEqual(
+    ordered.map((r) => [r.no, r.studentId, r.studentName, r.distanceMeters, r.status]),
+    [
+      [1, 'E20241406', 'An Thearayuk', 4, 'Present'],
+      [2, 'E20230366', 'CHOUP BUNTREE', null, 'Not checked in'],
+      [3, 'E20241299', 'DAM PECH', null, 'Present (manual)'],
+      [4, 'E20241358', 'YEM SIVELENG', null, 'Not checked in'],
+    ]
+  );
+
+  const csv = generateAttendanceCSV(session, records, {
+    rosterStudents: roster,
+    sortBy: 'name',
+  });
+  assert.equal(
+    csv.startsWith('\uFEFFNo.,Student ID,Student Name,Check-in Time,Distance (m),Status\r\n'),
+    true
+  );
+  assert.equal(csv.includes('1,E20241406,An Thearayuk,2026-12-16 08:15:05,4,Present\r\n'), true);
+  assert.equal(csv.includes('2,E20230366,CHOUP BUNTREE,,,Not checked in\r\n'), true);
+  assert.equal(csv.includes('3,E20241299,DAM PECH,2026-12-16 08:20:00,,Present (manual)\r\n'), true);
+});
+
+test('sorts attendance records and formats local date without UTC day shift', () => {
+  const localMidnight = new Date(2026, 11, 16, 0, 30, 0);
+  assert.equal(formatDateOnly(localMidnight), '2026-12-16');
+
+  const records = [
+    { studentId: 'ST2', studentName: 'Sok Dara', submittedAt: new Date(2026, 11, 16, 9, 0) },
+    { studentId: 'ST1', studentName: 'An Bona', submittedAt: new Date(2026, 11, 16, 10, 0) },
+  ];
+  assert.deepEqual(sortAttendanceRecords(records, 'name').map((r) => r.studentName), ['An Bona', 'Sok Dara']);
+  assert.deepEqual(sortAttendanceRecords(records, 'time-desc').map((r) => r.studentId), ['ST1', 'ST2']);
+});
+
+test('local API handles auth, rosters, sessions, public check-in, and persistence without 500 errors', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'attendflow-api-test-'));
+  const dbFilePath = path.join(tmpDir, 'attendflow.json');
+
+  const callApi = async (api, method, url, { body, cookie = '' } = {}) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.headers = cookie ? { cookie } : {};
+    req.destroy = () => {};
+
+    let statusCode = 200;
+    const headers = {};
+    let rawBody = '';
+
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(v) {
+        statusCode = v;
+      },
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v;
+      },
+      end(chunk = '') {
+        rawBody += String(chunk);
+      },
+    };
+
+    const promise = api.handleHttpRequest(req, res, () => {});
+    if (body !== undefined) {
+      req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+    }
+    req.emit('end');
+    await promise;
+
+    const setCookie = headers['set-cookie'];
+    const nextCookie = Array.isArray(setCookie)
+      ? setCookie.map((c) => c.split(';')[0]).join('; ')
+      : cookie;
+
+    return {
+      status: statusCode,
+      data: rawBody ? JSON.parse(rawBody) : null,
+      cookie: nextCookie,
+    };
+  };
+
+  try {
+    const api = createLocalApiHandler({ dbFilePath });
+
+    // Unauthenticated /me returns 401 (never 500)
+    const unauth = await callApi(api, 'GET', '/api/v1/auth/me');
+    assert.equal(unauth.status, 401);
+
+    // Register teacher
+    const reg = await callApi(api, 'POST', '/api/v1/auth/register', {
+      body: {
+        full_name: 'Dr. Sokha',
+        email: 'sokha@itc.edu.kh',
+        password: 'password123',
+      },
+    });
+    assert.equal(reg.status, 201);
+    assert.equal(reg.data.user.email, 'sokha@itc.edu.kh');
+    const authCookie = reg.cookie;
+
+    // Auto-seeds 32-student default class list on first GET /lists
+    const seededLists = await callApi(api, 'GET', '/api/v1/attendflow/lists', { cookie: authCookie });
+    assert.equal(seededLists.status, 200);
+    assert.equal(seededLists.data.length, 1);
+    assert.equal(seededLists.data[0].student_count, 32);
+
+    // Save custom class list
+    const savedList = await callApi(api, 'POST', '/api/v1/attendflow/lists', {
+      cookie: authCookie,
+      body: {
+        name: 'I3-GIC',
+        students: [
+          { student_id: 'e20241406', student_name: 'AN THEARAYUK', name_kh: 'អាន ធារាយុ', group: 'A' },
+          { student_id: 'e20240202', student_name: 'CHAB SOMAO', name_kh: 'ចាប សុម៉ៅ', group: 'A' },
+        ],
+      },
+    });
+    assert.equal(savedList.status, 201);
+
+    // Create open session
+    const now = Date.now();
+    const createdSession = await callApi(api, 'POST', '/api/v1/attendflow/sessions', {
+      cookie: authCookie,
+      body: {
+        title: 'Web Dev Lecture 1',
+        class_name: 'I3-GIC',
+        expected_students: 2,
+        opens_at: new Date(now - 60_000).toISOString(),
+        closes_at: new Date(now + 3600_000).toISOString(),
+        roster_list_id: savedList.data.id,
+        location: null,
+      },
+    });
+    assert.equal(createdSession.status, 201);
+    const sessionId = createdSession.data.id;
+
+    // Public lookup + check-in
+    const lookupOk = await callApi(api, 'GET', `/api/v1/attendflow/public/sessions/${sessionId}/students/e20241406`);
+    assert.equal(lookupOk.status, 200);
+    assert.equal(lookupOk.data.student_name, 'AN THEARAYUK');
+
+    const lookupMissing = await callApi(api, 'GET', `/api/v1/attendflow/public/sessions/${sessionId}/students/UNKNOWN99`);
+    assert.equal(lookupMissing.status, 404);
+    assert.equal(lookupMissing.data.error.code, 'not_on_list');
+
+    const checkInRes = await callApi(api, 'POST', `/api/v1/attendflow/public/sessions/${sessionId}/check-in`, {
+      body: { student_id: 'e20241406', student_name: 'typed anything' },
+    });
+    assert.equal(checkInRes.status, 201);
+    assert.equal(checkInRes.data.student_name, 'AN THEARAYUK');
+
+    // Duplicate check-in blocked with 409
+    const dupRes = await callApi(api, 'POST', `/api/v1/attendflow/public/sessions/${sessionId}/check-in`, {
+      body: { student_id: 'E20241406', student_name: 'AN THEARAYUK' },
+    });
+    assert.equal(dupRes.status, 409);
+    assert.equal(dupRes.data.error.code, 'already_checked_in');
+
+    // Manual check-in + reset
+    const manualRes = await callApi(api, 'POST', `/api/v1/attendflow/sessions/${sessionId}/manual-check-in`, {
+      cookie: authCookie,
+      body: { student_id: 'e20240202', student_name: 'CHAB SOMAO' },
+    });
+    assert.equal(manualRes.status, 201);
+    assert.equal(manualRes.data.manual, true);
+
+    const resetRes = await callApi(api, 'DELETE', `/api/v1/attendflow/sessions/${sessionId}/attendance/e20240202`, {
+      cookie: authCookie,
+    });
+    assert.equal(resetRes.status, 204);
+
+    // Batch create multiple sessions with blank titles (to name later) + inline rename + mark-all-present
+    const batchRes = await callApi(api, 'POST', '/api/v1/attendflow/sessions/batch', {
+      cookie: authCookie,
+      body: {
+        sessions: [
+          {
+            title: '',
+            class_name: '',
+            opens_at: new Date(now).toISOString(),
+            closes_at: new Date(now + 3600_000).toISOString(),
+            roster_list_id: savedList.data.id,
+          },
+          {
+            title: '',
+            class_name: '',
+            opens_at: new Date(now + 7 * 86400_000).toISOString(),
+            closes_at: new Date(now + 7 * 86400_000 + 3600_000).toISOString(),
+            roster_list_id: savedList.data.id,
+          },
+        ],
+      },
+    });
+    assert.equal(batchRes.status, 201);
+    assert.equal(batchRes.data.length, 2);
+    assert.equal(batchRes.data[0].title, 'Session 2');
+    assert.equal(batchRes.data[1].title, 'Session 3');
+
+    const renamedRes = await callApi(api, 'PATCH', `/api/v1/attendflow/sessions/${batchRes.data[0].id}`, {
+      cookie: authCookie,
+      body: { title: 'Discrete Mathematics W1' },
+    });
+    assert.equal(renamedRes.status, 200);
+    assert.equal(renamedRes.data.title, 'Discrete Mathematics W1');
+
+    const markAllRes = await callApi(api, 'POST', `/api/v1/attendflow/sessions/${batchRes.data[0].id}/mark-all-present`, {
+      cookie: authCookie,
+    });
+    assert.equal(markAllRes.status, 200);
+    assert.equal(markAllRes.data.length, 2);
+
+    // Reload from disk and verify persistence
+    const reloadedApi = createLocalApiHandler({ dbFilePath });
+    const me = await callApi(reloadedApi, 'GET', '/api/v1/auth/me', { cookie: authCookie });
+    assert.equal(me.status, 200);
+    const records = await callApi(reloadedApi, 'GET', `/api/v1/attendflow/sessions/${sessionId}/attendance`, {
+      cookie: authCookie,
+    });
+    assert.equal(records.status, 200);
+    assert.equal(records.data.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('computes weekly/monthly bounds and generates multi-session period CSV matrix', () => {
+  const wed = new Date(2026, 11, 16, 14, 0, 0);
+  const week = getWeekBounds(wed);
+  assert.equal(isWithinBounds(new Date(2026, 11, 14, 0, 0, 0), week), true); // Monday
+  assert.equal(isWithinBounds(new Date(2026, 11, 20, 23, 59, 0), week), true); // Sunday
+  assert.equal(isWithinBounds(new Date(2026, 11, 21, 0, 0, 1), week), false);
+
+  const month = getMonthBounds('2026-12');
+  assert.equal(isWithinBounds(new Date(2026, 11, 31, 23, 0, 0), month), true);
+  assert.equal(isWithinBounds(new Date(2027, 0, 1, 0, 0, 0), month), false);
+
+  const students = [
+    { studentId: 'E02', studentName: 'Sok Dara' },
+    { studentId: 'E01', studentName: 'An Bona' },
+  ];
+  const sessions = [
+    { id: 's2', title: 'Session 2', opensAt: new Date(2026, 11, 16, 8, 0) },
+    { id: 's1', title: 'Session 1', opensAt: new Date(2026, 11, 14, 8, 0) },
+  ];
+  const records = [
+    { sessionId: 's1', studentId: 'E01', studentName: 'An Bona', manual: false },
+    { sessionId: 's2', studentId: 'E01', studentName: 'An Bona', manual: true },
+  ];
+
+  const csv = generatePeriodAttendanceCSV('Week_Dec14', students, sessions, records);
+  assert.equal(
+    csv.startsWith('\uFEFFNo.,Student ID,Student Name,Session 1 (Dec 14),Session 2 (Dec 16),Present,Not checked in,Rate (%)\r\n'),
+    true
+  );
+  assert.equal(csv.includes('1,E01,An Bona,Present,Present (manual),2,0,100%\r\n'), true);
+  assert.equal(csv.endsWith('2,E02,Sok Dara,Not checked in,Not checked in,0,2,0%'), true);
+});
+
+test('generates valid ISO/IEC 18004 QR matrices for short codes and full URLs', () => {
+  const shortGrid = generateQrMatrix('K7M4P2');
+  assert.equal(shortGrid.length, 21); // Version 1
+  assert.equal(shortGrid[0][0], true);
+  assert.equal(shortGrid[3][3], true);
+  assert.equal(shortGrid[1][1], false);
+  assert.equal(shortGrid[21 - 8][8], true); // Dark module
+
+  const urlGrid = generateQrMatrix('http://localhost:5173/attend/K7M4P2');
+  assert.equal(urlGrid.length, 29); // Version 3 (35 bytes)
+  assert.equal(urlGrid[0][28], true); // Top-right finder corner
+  assert.equal(urlGrid[28][0], true); // Bottom-left finder corner
+  assert.equal(urlGrid[29 - 8][8], true); // Dark module
+});
+
+test('supports 6-char join codes, auto-late, excused status, list editing, and backup/restore', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'attendflow-pro-test-'));
+  const dbFilePath = path.join(tmpDir, 'attendflow.json');
+
+  const callApi = async (api, method, url, { body, cookie = '' } = {}) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.headers = cookie ? { cookie } : {};
+    req.destroy = () => {};
+    let statusCode = 200;
+    const headers = {};
+    let rawBody = '';
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(v) {
+        statusCode = v;
+      },
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v;
+      },
+      end(chunk = '') {
+        rawBody += String(chunk);
+      },
+    };
+    const p = api.handleHttpRequest(req, res, () => {});
+    if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+    req.emit('end');
+    await p;
+    const setCookie = headers['set-cookie'];
+    const nextCookie = Array.isArray(setCookie)
+      ? setCookie.map((c) => c.split(';')[0]).join('; ')
+      : cookie;
+    return {
+      status: statusCode,
+      data: rawBody ? JSON.parse(rawBody) : null,
+      cookie: nextCookie,
+    };
+  };
+
+  try {
+    const api = createLocalApiHandler({ dbFilePath });
+    const reg = await callApi(api, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Prof. Vichka', email: 'vichka@itc.edu.kh', password: 'password123' },
+    });
+    const cookie = reg.cookie;
+
+    // Create list & update it with PUT
+    const listRes = await callApi(api, 'POST', '/api/v1/attendflow/lists', {
+      cookie,
+      body: {
+        name: 'Group A',
+        students: [{ student_id: 'E01', student_name: 'Student One' }],
+      },
+    });
+    const updatedList = await callApi(api, 'PUT', `/api/v1/attendflow/lists/${listRes.data.id}`, {
+      cookie,
+      body: {
+        name: 'Group A Updated',
+        students: [
+          { student_id: 'E01', student_name: 'Student One' },
+          { student_id: 'E02', student_name: 'Student Two' },
+        ],
+      },
+    });
+    assert.equal(updatedList.status, 200);
+    assert.equal(updatedList.data.student_count, 2);
+
+    // Create session opened 20 min ago with 10-min late threshold
+    const now = Date.now();
+    const sess = await callApi(api, 'POST', '/api/v1/attendflow/sessions', {
+      cookie,
+      body: {
+        title: 'Algorithms',
+        class_name: 'Group A Updated',
+        opens_at: new Date(now - 20 * 60_000).toISOString(),
+        closes_at: new Date(now + 40 * 60_000).toISOString(),
+        late_after_minutes: 10,
+        roster_list_id: listRes.data.id,
+      },
+    });
+    assert.equal(sess.status, 201);
+    assert.equal(sess.data.join_code.length, 6);
+
+    // Student checks in using the 6-character join_code -> auto-marked Late
+    const lateCheckIn = await callApi(
+      api,
+      'POST',
+      `/api/v1/attendflow/public/sessions/${sess.data.join_code}/check-in`,
+      { body: { student_id: 'e01', student_name: 'Student One' } }
+    );
+    assert.equal(lateCheckIn.status, 201);
+    assert.equal(lateCheckIn.data.status_type, 'late');
+
+    // Teacher marks E02 as Excused
+    const excusedRes = await callApi(
+      api,
+      'POST',
+      `/api/v1/attendflow/sessions/${sess.data.id}/manual-check-in`,
+      {
+        cookie,
+        body: { student_id: 'E02', student_name: 'Student Two', status_type: 'excused' },
+      }
+    );
+    assert.equal(excusedRes.status, 201);
+    assert.equal(excusedRes.data.status_type, 'excused');
+
+    // Verify 6-column CSV renders Late and Excused
+    const csv = generateAttendanceCSV(
+      { title: 'Algorithms', className: 'Group A' },
+      [
+        { studentId: 'E01', studentName: 'Student One', statusType: 'late', submittedAt: new Date(2026, 11, 16, 9, 25) },
+        { studentId: 'E02', studentName: 'Student Two', statusType: 'excused', manual: true, submittedAt: new Date(2026, 11, 16, 9, 30) },
+      ],
+      {
+        rosterStudents: [
+          { studentId: 'E01', studentName: 'Student One' },
+          { studentId: 'E02', studentName: 'Student Two' },
+        ],
+      }
+    );
+    assert.equal(csv.includes(',Late\r\n'), true);
+    assert.equal(csv.endsWith(',Excused'), true);
+
+    // Backup & Restore into a brand-new DB
+    const backup = await callApi(api, 'GET', '/api/v1/attendflow/backup', { cookie });
+    assert.equal(backup.status, 200);
+    assert.equal(backup.data.sessions.length, 1);
+
+    const dbFile2 = path.join(tmpDir, 'restored.json');
+    const api2 = createLocalApiHandler({ dbFilePath: dbFile2 });
+    const reg2 = await callApi(api2, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Prof. Vichka 2', email: 'v2@itc.edu.kh', password: 'password123' },
+    });
+    const restoreRes = await callApi(api2, 'POST', '/api/v1/attendflow/restore', {
+      cookie: reg2.cookie,
+      body: backup.data,
+    });
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.data.sessions_count, 1);
+    assert.equal(restoreRes.data.attendance_count, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

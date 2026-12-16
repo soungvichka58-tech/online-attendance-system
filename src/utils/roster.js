@@ -12,9 +12,9 @@ const normalizeHeader = (value) => String(value ?? '').trim().toLowerCase().repl
 
 // Header names are compared after removing spaces, underscores and punctuation.
 const HEADER_ALIASES = {
-  id: ['studentid', 'id', 'studentcode', 'idno', 'studentidno', 'studentnumber'],
-  name: ['fullname', 'studentname', 'name', 'nameen', 'englishname', 'fullnameen', 'namelatin'],
-  nameKh: ['namekh', 'khmername', 'khname', 'namekhmer', 'fullnamekh'],
+  id: ['studentid', 'id', 'studentcode', 'idno', 'studentidno', 'studentnumber', 'matricule', 'code', 'codeetudiant'],
+  name: ['fullname', 'studentname', 'name', 'names', 'nom', 'noms', 'nometprenom', 'nomprenom', 'nameen', 'englishname', 'fullnameen', 'namelatin'],
+  nameKh: ['namekh', 'khmername', 'khname', 'namekhmer', 'fullnamekh', 'nomkh'],
   group: ['group', 'groupe', 'section'],
 };
 
@@ -103,3 +103,64 @@ export function compareRoster(students, records) {
   const byId = new Map(records.map((record) => [record.studentIdNormalized || normalizeStudentId(record.studentId), record]));
   return students.map((student) => ({ ...student, attendance: byId.get(student.studentId) || null }));
 }
+
+const textCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+export const compareNaturalText = (a, b) =>
+  textCollator.compare(cleanText(a), cleanText(b));
+
+export function sortStudents(students, sortBy = 'name') {
+  const list = Array.isArray(students) ? [...students] : [];
+  if (sortBy === 'list' || sortBy === 'original') return list;
+
+  return list.sort((a, b) => {
+    if (sortBy === 'id') {
+      return (
+        compareNaturalText(a.studentId, b.studentId) ||
+        compareNaturalText(a.studentName, b.studentName)
+      );
+    }
+    if (sortBy === 'group') {
+      const groupA = cleanText(a.group);
+      const groupB = cleanText(b.group);
+      if (Boolean(groupA) !== Boolean(groupB)) return groupA ? -1 : 1;
+      const groupDiff = compareNaturalText(groupA, groupB);
+      if (groupDiff !== 0) return groupDiff;
+    }
+    return (
+      compareNaturalText(a.studentName, b.studentName) ||
+      compareNaturalText(a.studentId, b.studentId)
+    );
+  });
+}
+
+export function sortAttendanceRecords(records, sortBy = 'name') {
+  const list = Array.isArray(records) ? [...records] : [];
+  const toTime = (value) => {
+    if (!value) return 0;
+    const date = value?.toDate ? value.toDate() : new Date(value);
+    return Number.isNaN(date.getTime()) ? 0 : date.getTime();
+  };
+
+  return list.sort((a, b) => {
+    if (sortBy === 'time-desc') {
+      return toTime(b.submittedAt) - toTime(a.submittedAt) || compareNaturalText(a.studentName, b.studentName);
+    }
+    if (sortBy === 'time-asc') {
+      return toTime(a.submittedAt) - toTime(b.submittedAt) || compareNaturalText(a.studentName, b.studentName);
+    }
+    if (sortBy === 'id') {
+      return (
+        compareNaturalText(a.studentId, b.studentId) ||
+        compareNaturalText(a.studentName, b.studentName) ||
+        toTime(a.submittedAt) - toTime(b.submittedAt)
+      );
+    }
+    return (
+      compareNaturalText(a.studentName, b.studentName) ||
+      compareNaturalText(a.studentId, b.studentId) ||
+      toTime(a.submittedAt) - toTime(b.submittedAt)
+    );
+  });
+}
+
