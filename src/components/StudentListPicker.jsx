@@ -26,8 +26,10 @@ import {
   deleteStudentList,
   fetchStudentList,
   fetchStudentLists,
+  saveStudentPhoto,
   updateStudentList,
 } from '../api/attendflow';
+import Avatar from './Avatar';
 import { DEFAULT_CLASS_LIST_NAME, DEFAULT_CLASS_STUDENTS } from '../data/defaultClassRoster';
 
 const TEMPLATE_CSV =
@@ -61,7 +63,17 @@ const StudentPreview = ({ students, totalCount }) => {
               <tr key={student.studentId} className="hover:bg-slate-50/80">
                 <td className="py-2 px-2.5 text-slate-400 tabular-nums">{idx + 1}</td>
                 <td className="py-2 px-2.5 font-mono font-semibold text-indigo-700">{student.studentId}</td>
-                <td className="py-2 px-2.5 font-medium text-slate-800">{student.studentName}</td>
+                <td className="py-2 px-2.5 font-medium text-slate-800">
+                  <div className="flex items-center gap-2">
+                    <Avatar
+                      src={student.photoUrl}
+                      name={student.studentName}
+                      seed={student.studentId}
+                      size="xs"
+                    />
+                    <span>{student.studentName}</span>
+                  </div>
+                </td>
                 {hasKh && <td className="py-2 px-2.5 text-slate-700">{student.nameKh}</td>}
                 {hasGroup && <td className="py-2 px-2.5 text-slate-600">{student.group}</td>}
               </tr>
@@ -419,13 +431,31 @@ const StudentListPicker = ({
                 </button>
               </div>
 
-              <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
+              <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
                 {editStudents.map((st, idx) => (
-                  <div key={st.studentId} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0 truncate">
-                      <span className="text-slate-400 mr-1.5 tabular-nums">{idx + 1}.</span>
-                      <span className="font-mono font-semibold text-indigo-700 mr-2">{st.studentId}</span>
-                      <span className="font-medium text-slate-800">{st.studentName}</span>
+                  <div key={st.studentId} className="px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="text-slate-400 tabular-nums w-5 shrink-0">{idx + 1}.</span>
+                      <Avatar
+                        src={st.photoUrl}
+                        name={st.studentName}
+                        seed={st.studentId}
+                        size="sm"
+                        editable
+                        onPhotoChange={async (url) => {
+                          await saveStudentPhoto(st.studentId, url);
+                          setEditStudents((prev) =>
+                            prev.map((x) =>
+                              x.studentId === st.studentId ? { ...x, photoUrl: url } : x
+                            )
+                          );
+                        }}
+                        uploadTitle={`Upload photo for ${st.studentName}`}
+                      />
+                      <div className="min-w-0 truncate">
+                        <span className="font-mono font-semibold text-indigo-700 mr-2">{st.studentId}</span>
+                        <span className="font-medium text-slate-800">{st.studentName}</span>
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -433,7 +463,7 @@ const StudentListPicker = ({
                         setEditStudents((prev) => prev.filter((x) => x.studentId !== st.studentId))
                       }
                       title="Remove student"
-                      className="p-1 text-slate-400 hover:text-rose-600"
+                      className="p-1 text-slate-400 hover:text-rose-600 shrink-0"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>

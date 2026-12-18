@@ -1,14 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
 import {
-  GraduationCap,
+  Camera,
+  Check,
   CheckCircle2,
   AlertTriangle,
   Clock,
   Send,
-  ShieldCheck,
   MapPin,
-  UserCheck,
   UserX,
   Pencil,
   X,
@@ -22,28 +21,42 @@ import {
 import { cleanText, normalizeStudentId, isValidStudentId } from '../../utils/roster';
 import { getCurrentPosition, checkStudentLocation } from '../../utils/location';
 import { locationSettingsFromSession } from '../../utils/sessionRestrictions';
-import { checkIn, fetchPublicSession, lookupStudent } from '../../api/attendflow';
+import { processProfileImageFile } from '../../utils/imageUtils';
+import {
+  checkIn,
+  fetchPublicSession,
+  fetchPublicStudentPhoto,
+  lookupStudent,
+  uploadPublicStudentPhoto,
+} from '../../api/attendflow';
+import Avatar from '../../components/Avatar';
+import { useStudentAuth } from '../../context/StudentAuthContext';
 import { appendStudentHistory } from './StudentCodeEntry';
+import toast from 'react-hot-toast';
 
 const STORAGE_KEY = 'attendflow_student_draft';
 
 const readSavedStudent = () => {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { studentId: '', studentName: '' };
+    if (!raw) return { studentId: '', studentName: '', photoUrl: '' };
     const parsed = JSON.parse(raw);
     return {
       studentId: typeof parsed?.studentId === 'string' ? parsed.studentId : '',
       studentName: typeof parsed?.studentName === 'string' ? parsed.studentName : '',
+      photoUrl: typeof parsed?.photoUrl === 'string' ? parsed.photoUrl : '',
     };
   } catch {
-    return { studentId: '', studentName: '' };
+    return { studentId: '', studentName: '', photoUrl: '' };
   }
 };
 
-const writeSavedStudent = (studentId, studentName) => {
+const writeSavedStudent = (studentId, studentName, photoUrl = '') => {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ studentId, studentName }));
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ studentId, studentName, photoUrl })
+    );
   } catch {
     // Ignore storage quota / privacy mode restrictions.
   }
@@ -51,6 +64,7 @@ const writeSavedStudent = (studentId, studentName) => {
 
 const StudentAttend = () => {
   const { sessionId } = useParams();
+  const { student: loggedInStudent } = useStudentAuth() || {};
 
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -59,18 +73,30 @@ const StudentAttend = () => {
   const initialDraft = readSavedStudent();
   const [studentId, setStudentId] = useState(initialDraft.studentId);
   const [studentName, setStudentName] = useState(initialDraft.studentName);
+  const [customPhotoUrl, setCustomPhotoUrl] = useState(initialDraft.photoUrl);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const photoInputRef = useRef(null);
+
   const [reviewing, setReviewing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [submittedRecord, setSubmittedRecord] = useState(null);
   const [submissionStage, setSubmissionStage] = useState('');
   const [locationResult, setLocationResult] = useState(null);
-  // Result of looking up the typed ID in the session's class list.
   const [lookup, setLookup] = useState({ status: 'idle', studentId: '', student: null });
+
+  useEffect(() => {
+    if (loggedInStudent && !studentId) {
+      setStudentId(loggedInStudent.studentId);
+      setStudentName(loggedInStudent.studentName);
+      if (loggedInStudent.photoUrl) setCustomPhotoUrl(loggedInStudent.photoUrl);
+    }
+  }, [loggedInStudent]);
 
   const usesClassList = Boolean(session?.requiresRoster);
   const normalizedInputId = normalizeStudentId(studentId);
 
+  // Lookup student profile (including photoUrl) from class list as they type their ID
   useEffect(() => {
     if (!usesClassList) return undefined;
     if (!isValidStudentId(normalizedInputId)) {
@@ -88,20 +114,43 @@ const StudentAttend = () => {
             studentId: normalizedInputId,
             student,
           });
+          if (student) {
+            setCustomPhotoUrl(student.photoUrl || '');
+          }
         }
       } catch (err) {
         console.error(err);
         if (!cancelled) setLookup({ status: 'error', studentId: normalizedInputId, student: null });
       }
-    }, 350);
+    }, 320);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
   }, [usesClassList, sessionId, normalizedInputId]);
 
+  // For open sessions without a roster, still fetch any saved photo for the typed ID
+  useEffect(() => {
+    if (usesClassList || !session || !isValidStudentId(normalizedInputId)) return undefined;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const savedPhoto = await fetchPublicStudentPhoto(sessionId, normalizedInputId);
+        if (!cancelled && savedPhoto) setCustomPhotoUrl(savedPhoto);
+      } catch {
+        // Ignore lookup error on open sessions
+      }
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [usesClassList, session, sessionId, normalizedInputId]);
+
   const confirmedStudent =
     lookup.status === 'found' && lookup.studentId === normalizedInputId ? lookup.student : null;
+
+  const activePhotoUrl = confirmedStudent?.photoUrl || customPhotoUrl || '';
 
   useEffect(() => {
     const fetchSession = async () => {
@@ -133,6 +182,44 @@ const StudentAttend = () => {
   const resolvedName = usesClassList
     ? confirmedStudent?.studentName ?? ''
     : cleanText(studentName);
+
+  const handleSaveStudentPhoto = async (dataUrl) => {
+    if (!isValidStudentId(normalizedInputId)) {
+      toast.error('Enter your Student ID first to save your profile photo.');
+      return;
+    }
+    setUploadingPhoto(true);
+    try {
+      const savedUrl = await uploadPublicStudentPhoto(sessionId, normalizedInputId, dataUrl);
+      setCustomPhotoUrl(savedUrl);
+      setLookup((prev) =>
+        prev.student && prev.studentId === normalizedInputId
+          ? { ...prev, student: { ...prev.student, photoUrl: savedUrl } }
+          : prev
+      );
+      if (submittedRecord) {
+        setSubmittedRecord((prev) => (prev ? { ...prev, photoUrl: savedUrl } : prev));
+      }
+      writeSavedStudent(normalizedInputId, resolvedName || studentName, savedUrl);
+      toast.success(savedUrl ? 'Profile photo updated!' : 'Profile photo removed.');
+    } catch (err) {
+      toast.error(err.message || 'Unable to upload profile photo.');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
+
+  const handleButtonPhotoPick = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await processProfileImageFile(file);
+      await handleSaveStudentPhoto(dataUrl);
+    } catch (err) {
+      toast.error(err.message || 'Could not process image.');
+    }
+  };
 
   const validateBeforeReview = () => {
     setFormError('');
@@ -198,8 +285,10 @@ const StudentAttend = () => {
         studentId: normalizedInputId,
         studentName: resolvedName,
         location,
+        photoUrl: activePhotoUrl || undefined,
       });
-      writeSavedStudent(normalizedInputId, resolvedName);
+      const finalPhoto = record.photoUrl || activePhotoUrl || '';
+      writeSavedStudent(normalizedInputId, resolvedName, finalPhoto);
       const savedReceipt = {
         sessionId: session.id,
         sessionTitle: session.title,
@@ -208,6 +297,7 @@ const StudentAttend = () => {
         studentName: record.studentName || resolvedName,
         nameKh: confirmedStudent?.nameKh || '',
         group: confirmedStudent?.group || '',
+        photoUrl: finalPhoto,
         statusType: record.statusType || 'present',
         submittedAt: record.submittedAt || new Date(),
       };
@@ -239,6 +329,7 @@ const StudentAttend = () => {
   const handleClearIdentity = () => {
     setStudentId('');
     if (!usesClassList) setStudentName('');
+    setCustomPhotoUrl('');
     setReviewing(false);
     setFormError('');
     setLookup({ status: 'idle', studentId: '', student: null });
@@ -246,10 +337,17 @@ const StudentAttend = () => {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-        <div className="flex flex-col items-center gap-3">
-          <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-          <p className="text-sm font-medium text-slate-600">Loading attendance session…</p>
+      <div className="min-h-screen bg-gic-student-canvas flex items-center justify-center p-4">
+        <div className="flex flex-col items-center gap-3 bg-white px-8 py-7 rounded-[28px] shadow-[0_24px_60px_-15px_rgba(30,58,138,0.16)] border border-white">
+          <img
+            src="/gic-logo.jpg"
+            alt="GICB logo"
+            className="w-12 h-12 rounded-full object-cover ring-2 ring-blue-100 shadow-sm animate-pulse"
+          />
+          <div className="w-8 h-8 border-4 border-[#0d6efd] border-t-transparent rounded-full animate-spin" />
+          <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
+            Loading GICB Session…
+          </p>
         </div>
       </div>
     );
@@ -257,8 +355,8 @@ const StudentAttend = () => {
 
   if (networkError) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-8 text-center shadow-sm">
+      <div className="min-h-screen bg-gic-student-canvas flex items-center justify-center p-4">
+        <div className="w-full max-w-[420px] bg-white rounded-[28px] border border-white p-8 text-center shadow-[0_24px_60px_-15px_rgba(30,58,138,0.16)]">
           <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-4">
             <AlertTriangle className="w-8 h-8" />
           </div>
@@ -266,7 +364,7 @@ const StudentAttend = () => {
           <p className="text-sm text-slate-600 mt-2">{networkError}</p>
           <button
             onClick={() => window.location.reload()}
-            className="mt-6 w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl transition"
+            className="mt-6 w-full py-3 px-4 bg-gradient-to-r from-[#0b63f6] to-[#5b3df5] text-white font-bold rounded-xl shadow-md transition"
           >
             Try Again
           </button>
@@ -278,12 +376,20 @@ const StudentAttend = () => {
   const sessionStatus = getSessionComputedStatus(session);
   if (!session || sessionStatus !== 'open') {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-8 text-center shadow-sm">
+      <div className="min-h-screen bg-gic-student-canvas flex items-center justify-center p-4">
+        <div className="w-full max-w-[420px] bg-white rounded-[28px] border border-white p-8 text-center shadow-[0_24px_60px_-15px_rgba(30,58,138,0.16)]">
+          <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-slate-100 text-slate-800 text-xs font-bold mb-4">
+            <img
+              src="/gic-logo.jpg"
+              alt="GICB logo"
+              className="w-5 h-5 rounded-full object-cover bg-white"
+            />
+            <span>GICB Student Check-In</span>
+          </div>
           <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto mb-4">
             <AlertTriangle className="w-8 h-8" />
           </div>
-          <h1 className="text-xl font-bold text-slate-900">
+          <h1 className="text-xl font-extrabold text-slate-900">
             {!session
               ? 'Invalid Attendance Link'
               : sessionStatus === 'scheduled'
@@ -298,8 +404,8 @@ const StudentAttend = () => {
               : `This session "${session.title}" is closed and no longer accepting attendance submissions.`}
           </p>
           {session && (
-            <div className="mt-5 p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
-              <p className="font-semibold text-slate-800">{session.title}</p>
+            <div className="mt-5 p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
+              <p className="font-bold text-slate-800">{session.title}</p>
               <p>Class: {session.className}</p>
               <p>Closed at: {formatDateTime(session.closesAt)}</p>
             </div>
@@ -311,308 +417,389 @@ const StudentAttend = () => {
 
   if (submittedRecord) {
     return (
-      <div className="min-h-screen bg-gradient-to-b from-emerald-50/70 via-slate-50 to-slate-100 flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-8 text-center shadow-xl space-y-5">
-          <div className="w-16 h-16 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-100 flex items-center justify-center mx-auto">
-            <CheckCircle2 className="w-10 h-10" />
-          </div>
-          <div>
-            <span
-              className={`inline-flex px-3 py-1 rounded-full text-xs font-semibold mb-2 ${
-                submittedRecord.statusType === 'late'
-                  ? 'bg-amber-100 text-amber-800'
-                  : 'bg-emerald-100 text-emerald-800'
-              }`}
-            >
-              {submittedRecord.statusType === 'late' ? 'Recorded (Late Arrival)' : 'Verified & Saved'}
-            </span>
-            <h1 className="text-2xl font-bold text-slate-900">Attendance Recorded!</h1>
-            <p className="text-sm text-slate-600 mt-1">
-              Your check-in has been confirmed for this class session.
-            </p>
-          </div>
-
-          <div className="bg-slate-50 rounded-2xl border border-slate-200 p-4 text-left text-sm space-y-2.5">
-            <div className="flex justify-between gap-3">
-              <span className="text-slate-500">Student ID</span>
-              <span className="font-mono font-bold text-indigo-700">
-                {submittedRecord.studentId}
-              </span>
+      <div className="min-h-screen bg-gic-student-canvas flex items-center justify-center p-4">
+        <div className="w-full max-w-[420px] bg-white rounded-[28px] border border-white shadow-[0_24px_60px_-15px_rgba(30,58,138,0.18)] overflow-hidden animate-fade-in-up">
+          <div className="bg-gradient-to-b from-[#071d3d] via-[#0c357a] to-[#0a58ca] p-6 text-white text-center space-y-3">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 border border-white/20 text-xs font-bold">
+              <img
+                src="/gic-logo.jpg"
+                alt="GICB logo"
+                className="w-5 h-5 rounded-full object-cover bg-white"
+              />
+              <span>GICB Official Check-In</span>
             </div>
-            <div className="flex justify-between gap-3">
-              <span className="text-slate-500">Full Name</span>
-              <span className="font-semibold text-slate-900 text-right">
-                {submittedRecord.studentName}
-              </span>
-            </div>
-            {submittedRecord.nameKh && (
-              <div className="flex justify-between gap-3">
-                <span className="text-slate-500">Name (KH)</span>
-                <span className="font-medium text-slate-800 text-right">
-                  {submittedRecord.nameKh}
+            <div className="flex justify-center">
+              <div className="relative">
+                <Avatar
+                  src={submittedRecord.photoUrl}
+                  name={submittedRecord.studentName}
+                  seed={submittedRecord.studentId}
+                  size="xl"
+                  toneClass="bg-[#0ca678]"
+                />
+                <span className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-[#0ca678] border-2 border-white text-white flex items-center justify-center shadow">
+                  <Check className="w-4 h-4 stroke-[3]" />
                 </span>
               </div>
-            )}
-            <div className="flex justify-between gap-3">
-              <span className="text-slate-500">Class / Group</span>
-              <span className="font-medium text-slate-800 text-right">
-                {session.className}
-                {submittedRecord.group ? ` · Group ${submittedRecord.group}` : ''}
-              </span>
             </div>
-            <div className="flex justify-between gap-3">
-              <span className="text-slate-500">Session</span>
-              <span className="font-medium text-slate-800 text-right">{session.title}</span>
-            </div>
-            <div className="flex justify-between gap-3 pt-1.5 border-t border-slate-200/80 text-xs">
-              <span className="text-slate-500">Recorded At</span>
-              <span className="font-medium text-slate-700">
-                {formatDateTime(submittedRecord.submittedAt)}
+            <div>
+              <span
+                className={`inline-flex px-3 py-0.5 rounded-full text-[11px] font-bold mb-1 ${
+                  submittedRecord.statusType === 'late'
+                    ? 'bg-amber-300 text-amber-950'
+                    : 'bg-emerald-300 text-emerald-950'
+                }`}
+              >
+                {submittedRecord.statusType === 'late'
+                  ? 'Recorded · Late Arrival'
+                  : 'Verified & Saved'}
               </span>
+              <h1 className="text-xl font-extrabold">Attendance Recorded!</h1>
             </div>
           </div>
 
-          <p className="text-xs text-slate-400">You may now safely close this tab.</p>
+          <div className="p-6 space-y-4">
+            <div className="rounded-2xl border border-[#ccebd9] bg-[#eefaf3] p-4 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-extrabold text-slate-900 truncate">
+                  {submittedRecord.studentName}
+                </p>
+                {submittedRecord.nameKh && (
+                  <p className="text-xs font-medium text-slate-700 truncate">
+                    {submittedRecord.nameKh}
+                  </p>
+                )}
+                <p className="text-xs text-slate-500">
+                  ID{' '}
+                  <span className="font-mono font-bold text-[#14804a]">
+                    {submittedRecord.studentId}
+                  </span>
+                  {submittedRecord.group ? ` · Group ${submittedRecord.group}` : ''}
+                </p>
+              </div>
+              <CheckCircle2 className="w-6 h-6 text-[#0ca678] shrink-0" />
+            </div>
+
+            <div className="bg-slate-50 rounded-2xl border border-slate-200/80 p-4 text-left text-xs space-y-2">
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Session</span>
+                <span className="font-bold text-slate-800 text-right">{session.title}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Class / Group</span>
+                <span className="font-semibold text-slate-800 text-right">
+                  {session.className}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3 pt-2 border-t border-slate-200/80">
+                <span className="text-slate-500">Recorded At</span>
+                <span className="font-semibold text-slate-700 tabular-nums">
+                  {formatDateTime(submittedRecord.submittedAt)}
+                </span>
+              </div>
+            </div>
+
+            <div className="text-center space-y-2">
+              <Link
+                to={loggedInStudent ? '/student' : '/student/login'}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0b63f6] hover:underline"
+              >
+                <span>View My Attendance History by Sessions</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+              <p className="text-xs text-slate-400">
+                You may also safely close this tab.
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-indigo-50/70 via-slate-50 to-slate-100 flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200/90 shadow-xl overflow-hidden">
-        <div className="bg-gradient-to-br from-indigo-600 to-indigo-700 p-6 text-white">
-          <div className="flex items-center justify-between gap-2 mb-2.5">
-            <div className="flex items-center gap-2 text-indigo-100 text-xs font-semibold uppercase tracking-wider">
-              <GraduationCap className="w-4 h-4" />
-              <span>AttendFlow Check-In</span>
+    <div className="min-h-screen bg-gic-student-canvas flex items-center justify-center p-4">
+      <input
+        ref={photoInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleButtonPhotoPick}
+        className="hidden"
+      />
+
+      <div className="w-full max-w-[420px] bg-white rounded-[28px] border border-white/90 shadow-[0_24px_60px_-15px_rgba(30,58,138,0.18)] overflow-hidden animate-fade-in-up">
+        {/* Mockup Navy -> Electric Blue Header */}
+        <div className="bg-gradient-to-b from-[#071d3d] via-[#0b3578] to-[#0a58ca] px-6 pt-6 pb-5 text-white">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-3">
+              <img
+                src="/gic-logo.jpg"
+                alt="GICB logo"
+                className="w-11 h-11 rounded-full object-cover bg-white p-0.5 shadow-md shrink-0"
+              />
+              <div>
+                <div className="text-[17px] font-extrabold tracking-tight text-white leading-none">
+                  GICB
+                </div>
+                <div className="text-[10px] text-blue-100/90 font-semibold uppercase tracking-[0.12em] mt-1">
+                  Student Check-In
+                </div>
+              </div>
             </div>
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/15 text-white text-xs font-semibold">
-              <Clock className="w-3 h-3" />
-              {getSessionTimeHint(session)}
+
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-teal-400/15 border border-teal-300/35 text-[#7ef3d8] text-xs font-semibold shrink-0">
+              <Clock className="w-3.5 h-3.5" />
+              <span>{getSessionTimeHint(session)}</span>
             </span>
           </div>
-          <h1 className="text-xl font-bold leading-snug">{session.title}</h1>
-          <p className="text-xs text-indigo-100 mt-1.5">
-            {session.className} · Closes at {formatDateTime(session.closesAt)}
+
+          <h1 className="text-lg font-bold text-white leading-snug mt-4">{session.title}</h1>
+          <p className="text-xs text-blue-100/85 mt-1.5 flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-blue-200/80 shrink-0" />
+            <span>
+              {session.className} · Closes {formatDateTime(session.closesAt)}
+            </span>
           </p>
 
-          <div className="mt-4 pt-3.5 border-t border-white/15 flex items-center gap-2 text-xs font-medium">
-            <span
-              className={`px-2.5 py-1 rounded-lg ${
-                !reviewing ? 'bg-white text-indigo-700 font-bold' : 'bg-white/15 text-indigo-100'
+          {/* Connected Pill Stepper */}
+          <div className="mt-4 pt-3.5 border-t border-white/15 flex items-center">
+            <div
+              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs transition ${
+                !reviewing
+                  ? 'bg-[#0d6efd] text-white font-bold shadow-[0_4px_14px_rgba(13,110,253,0.55)] border border-blue-300/40'
+                  : 'bg-white/12 text-blue-100 font-semibold border border-white/20'
               }`}
             >
-              1. Enter Details
-            </span>
-            <ArrowRight className="w-3.5 h-3.5 text-indigo-200" />
-            <span
-              className={`px-2.5 py-1 rounded-lg ${
-                reviewing ? 'bg-white text-indigo-700 font-bold' : 'bg-white/15 text-indigo-100'
+              {!reviewing && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+              <span>1. Enter ID</span>
+            </div>
+
+            <div
+              className={`flex-1 h-[1.5px] mx-2.5 rounded-full ${
+                reviewing ? 'bg-blue-300/75' : 'bg-white/25'
+              }`}
+            />
+
+            <div
+              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs transition ${
+                reviewing
+                  ? 'bg-[#0d6efd] text-white font-bold shadow-[0_4px_14px_rgba(13,110,253,0.55)] border border-blue-300/40'
+                  : 'bg-white/10 text-blue-100/90 font-medium border border-white/20'
               }`}
             >
-              2. Verify &amp; Submit
-            </span>
+              {reviewing && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+              <span>2. Confirm</span>
+            </div>
           </div>
         </div>
 
         {reviewing ? (
-          <form onSubmit={handleConfirmSubmit} className="p-6 sm:p-8 space-y-5">
-            <div className="rounded-2xl border border-indigo-200 bg-indigo-50/60 p-4 space-y-3">
+          <form onSubmit={handleConfirmSubmit} className="p-6 space-y-4">
+            {session.requiresLocation && (
+              <div className="rounded-xl bg-[#eef5ff] border border-[#d6e6ff] px-3.5 py-2.5 flex items-center gap-2 text-xs font-semibold text-[#1d5bbf]">
+                <MapPin className="w-4 h-4 shrink-0 text-[#2563eb]" />
+                <span>
+                  {locationResult
+                    ? `Verified GPS: ${Math.ceil(locationResult.distanceMeters)} m away (±${Math.ceil(
+                        locationResult.accuracy
+                      )} m)`
+                    : `Classroom GPS required (within ${session.radiusMeters} m)`}
+                </span>
+              </div>
+            )}
+
+            <div className="rounded-2xl border border-[#ccebd9] bg-[#eefaf3] p-4 space-y-3">
               <div className="flex items-center justify-between">
-                <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-indigo-700">
-                  <UserCheck className="w-4 h-4" />
-                  Verify Your Information
+                <p className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#14804a]">
+                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                  <span>Confirm Your Profile</span>
                 </p>
                 <button
                   type="button"
                   disabled={submitting}
                   onClick={() => setReviewing(false)}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-slate-800 disabled:opacity-50"
                 >
-                  <Pencil className="w-3.5 h-3.5" />
-                  Edit / Correct
+                  <Pencil className="w-3 h-3" />
+                  <span>Edit</span>
                 </button>
               </div>
 
-              <p className="text-xs text-slate-600">
-                Please double-check your name and ID before submitting. Only one submission is allowed per student ID.
-              </p>
-
-              <div className="rounded-xl bg-white border border-slate-200 p-3.5 space-y-2 text-sm">
-                <div className="flex justify-between gap-3">
-                  <span className="text-slate-500">Student ID</span>
-                  <span className="font-mono font-bold text-indigo-700">{normalizedInputId}</span>
-                </div>
-                <div className="flex justify-between gap-3">
-                  <span className="text-slate-500">Full Name</span>
-                  <span className="font-bold text-slate-900 text-right">{resolvedName}</span>
-                </div>
-                {confirmedStudent?.nameKh && (
-                  <div className="flex justify-between gap-3">
-                    <span className="text-slate-500">Name (KH)</span>
-                    <span className="font-medium text-slate-800 text-right">
+              <div className="flex items-center gap-3.5">
+                <Avatar
+                  src={activePhotoUrl}
+                  name={resolvedName}
+                  seed={normalizedInputId}
+                  size="lg"
+                  toneClass="bg-[#0ca678]"
+                  editable
+                  onPhotoChange={handleSaveStudentPhoto}
+                  uploadTitle="Change your profile photo"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-base font-extrabold text-slate-900 truncate">{resolvedName}</p>
+                  {confirmedStudent?.nameKh && (
+                    <p className="text-xs font-medium text-slate-700 truncate">
                       {confirmedStudent.nameKh}
+                    </p>
+                  )}
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    ID{' '}
+                    <span className="font-mono font-bold text-[#14804a]">
+                      {normalizedInputId}
                     </span>
-                  </div>
-                )}
-                {confirmedStudent?.group && (
-                  <div className="flex justify-between gap-3">
-                    <span className="text-slate-500">Group</span>
-                    <span className="font-semibold text-slate-800">{confirmedStudent.group}</span>
-                  </div>
-                )}
-                <div className="flex justify-between gap-3 pt-1.5 border-t border-slate-100 text-xs">
-                  <span className="text-slate-500">Class</span>
-                  <span className="font-medium text-slate-700">{session.className}</span>
+                    {confirmedStudent?.group ? ` · Group ${confirmedStudent.group}` : ''}
+                  </p>
                 </div>
               </div>
             </div>
 
-            {session.requiresLocation && (
-              <div className="rounded-xl border border-indigo-100 bg-slate-50 p-3 space-y-1.5 text-xs text-slate-700">
-                <p className="flex items-center gap-1.5 font-semibold text-indigo-800">
-                  <MapPin className="w-4 h-4" />
-                  Location verification ({session.radiusMeters} m classroom radius)
-                </p>
-                <p>
-                  Your browser will verify your classroom distance when you tap Confirm below.
-                </p>
-                {locationResult && (
-                  <p role="status" className="text-emerald-700 font-medium">
-                    Verified: {Math.ceil(locationResult.distanceMeters)} m away (±
-                    {Math.ceil(locationResult.accuracy)} m).
-                  </p>
-                )}
-              </div>
-            )}
-
-            <div className="flex flex-col sm:flex-row gap-2.5">
+            <div className="flex gap-2.5 pt-1">
               <button
                 type="button"
                 disabled={submitting}
                 onClick={() => setReviewing(false)}
-                className="sm:w-2/5 py-3 px-4 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-sm font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-50"
+                className="w-1/3 py-3.5 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition disabled:opacity-50"
               >
-                <Pencil className="w-4 h-4" />
-                <span>Correct Info</span>
+                <Pencil className="w-3.5 h-3.5" />
+                <span>Edit</span>
               </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="sm:w-3/5 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold shadow-md shadow-emerald-200 flex items-center justify-center gap-2 transition"
+                className="w-2/3 py-3.5 px-4 rounded-xl bg-gradient-to-r from-[#0b63f6] via-[#2b5bf5] to-[#5b3df5] hover:from-[#0956d9] hover:to-[#4c2fe0] disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-[0_10px_24px_-6px_rgba(43,91,245,0.5)] flex items-center justify-center gap-2 transition"
               >
                 <Send className="w-4 h-4" />
                 <span role="status">
                   {submitting
                     ? submissionStage
                     : session.requiresLocation
-                    ? 'Check Location & Confirm'
+                    ? 'Verify GPS & Submit'
                     : 'Confirm & Submit'}
                 </span>
               </button>
             </div>
+
+            <div className="flex items-center justify-center gap-1.5 text-xs text-slate-500 pt-0.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-[#10b981]" />
+              <span>One verified submission per student ID</span>
+            </div>
           </form>
         ) : (
-          <form onSubmit={handleContinueToReview} className="p-6 sm:p-8 space-y-5">
+          <form onSubmit={handleContinueToReview} className="p-6 space-y-4">
             {formError && (
               <div
                 role="alert"
-                className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2.5"
+                className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2.5"
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{formError}</span>
               </div>
             )}
 
-            {usesClassList && (
-              <p className="rounded-xl bg-indigo-50 border border-indigo-100 p-3 text-xs text-indigo-800 leading-relaxed">
-                Enter your <strong>Student ID</strong>. Your official name from the class roster will appear automatically so you can verify it before submitting.
-              </p>
-            )}
-
             {session.requiresLocation && (
-              <div className="rounded-xl border border-indigo-100 bg-indigo-50/70 p-3 space-y-1.5 text-xs text-indigo-800">
-                <p className="flex items-center gap-1.5 font-semibold">
-                  <MapPin className="w-4 h-4" />
-                  Classroom location required (within {session.radiusMeters} m)
-                </p>
-                <p>Allow precise location access on the next step when confirming attendance.</p>
+              <div className="rounded-xl bg-[#eef5ff] border border-[#d6e6ff] px-3.5 py-2.5 flex items-center gap-2 text-xs font-semibold text-[#1d5bbf]">
+                <MapPin className="w-4 h-4 shrink-0 text-[#2563eb]" />
+                <span>Classroom GPS required (within {session.radiusMeters} m)</span>
               </div>
             )}
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
-                Class / Group
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                Student ID <span className="text-rose-500">*</span>
               </label>
-              <input
-                type="text"
-                readOnly
-                value={session.className}
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-sm font-semibold cursor-not-allowed"
-              />
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
-                  Student ID <span className="text-rose-500">*</span>
-                </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  required
+                  value={studentId}
+                  disabled={submitting}
+                  onChange={(e) => {
+                    setStudentId(e.target.value);
+                    if (formError) setFormError('');
+                  }}
+                  placeholder="E20240672"
+                  className="w-full pl-4 pr-10 py-3 rounded-xl border border-slate-200 bg-white text-sm font-bold text-slate-900 uppercase tracking-wide shadow-[0_1px_2px_rgba(15,23,42,0.03)] focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 outline-none transition"
+                />
                 {studentId && (
                   <button
                     type="button"
                     onClick={handleClearIdentity}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600"
+                    aria-label="Clear student ID"
+                    className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-600 transition"
                   >
-                    <X className="w-3 h-3" />
-                    Clear
+                    <X className="w-4 h-4" />
                   </button>
                 )}
               </div>
-              <input
-                type="text"
-                required
-                value={studentId}
-                disabled={submitting}
-                onChange={(e) => {
-                  setStudentId(e.target.value);
-                  if (formError) setFormError('');
-                }}
-                placeholder="e.g., E20240001"
-                className="w-full px-4 py-3 rounded-xl border border-slate-300 text-sm font-mono uppercase focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 outline-none"
-              />
             </div>
 
             {usesClassList ? (
               <div aria-live="polite">
                 {lookup.status === 'checking' && (
-                  <p className="text-xs text-slate-500">Looking up your name in the class roster…</p>
+                  <p className="text-xs font-medium text-blue-600 animate-pulse">
+                    Checking class roster…
+                  </p>
                 )}
                 {confirmedStudent && (
-                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50/80 p-4 space-y-1.5">
+                  <div className="rounded-2xl border border-[#ccebd9] bg-[#eefaf3] p-4 space-y-3">
                     <div className="flex items-center justify-between">
-                      <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-emerald-700">
-                        <UserCheck className="w-4 h-4" />
-                        Class Member Found
+                      <p className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#14804a]">
+                        <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                        <span>Class Member Matched</span>
                       </p>
                       <button
                         type="button"
                         onClick={handleClearIdentity}
-                        className="text-xs font-semibold text-slate-600 hover:text-rose-600"
+                        className="text-xs font-medium text-slate-500 hover:text-slate-800"
                       >
-                        Not you? Change ID
+                        Not you?
                       </button>
                     </div>
-                    <p className="text-base font-bold text-slate-900">
-                      {confirmedStudent.studentName}
-                    </p>
-                    {confirmedStudent.nameKh && (
-                      <p className="text-sm font-medium text-slate-800">{confirmedStudent.nameKh}</p>
-                    )}
-                    <p className="text-xs text-slate-600">
-                      ID <span className="font-mono font-semibold">{confirmedStudent.studentId}</span>
-                      {confirmedStudent.group ? ` · Group ${confirmedStudent.group}` : ''}
-                    </p>
+                    <div className="flex items-center gap-3.5">
+                      <Avatar
+                        src={activePhotoUrl}
+                        name={confirmedStudent.studentName}
+                        seed={confirmedStudent.studentId}
+                        size="lg"
+                        toneClass="bg-[#0ca678]"
+                        editable
+                        onPhotoChange={handleSaveStudentPhoto}
+                        uploadTitle="Upload or change your profile photo"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-extrabold text-slate-900 truncate">
+                          {confirmedStudent.studentName}
+                        </p>
+                        {confirmedStudent.nameKh && (
+                          <p className="text-xs font-medium text-slate-700 truncate">
+                            {confirmedStudent.nameKh}
+                          </p>
+                        )}
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          ID{' '}
+                          <span className="font-mono font-bold text-[#14804a]">
+                            {confirmedStudent.studentId}
+                          </span>
+                          {confirmedStudent.group ? ` · Group ${confirmedStudent.group}` : ''}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={uploadingPhoto}
+                          onClick={() => photoInputRef.current?.click()}
+                          className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-bold text-[#0b63f6] hover:text-blue-800 disabled:opacity-50"
+                        >
+                          <Camera className="w-3 h-3" />
+                          <span>
+                            {uploadingPhoto
+                              ? 'Saving photo…'
+                              : activePhotoUrl
+                              ? 'Change profile photo'
+                              : 'Upload your photo'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 )}
                 {lookup.status === 'notfound' && lookup.studentId === normalizedInputId && (
@@ -623,7 +810,7 @@ const StudentAttend = () => {
                     <UserX className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>
                       ID <strong>{lookup.studentId}</strong> is not in the class list for{' '}
-                      <strong>{session.className}</strong>. Please check and correct your ID.
+                      <strong>{session.className}</strong>. Check your ID and try again.
                     </span>
                   </p>
                 )}
@@ -637,40 +824,73 @@ const StudentAttend = () => {
                 )}
               </div>
             ) : (
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1.5">
-                  Full Name <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={studentName}
-                  disabled={submitting}
-                  onChange={(e) => {
-                    setStudentName(e.target.value);
-                    if (formError) setFormError('');
-                  }}
-                  placeholder="Enter your full name (e.g., SOK DARA)"
-                  className="w-full px-4 py-3 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 outline-none"
-                />
-                <p className="text-xs text-slate-500 mt-1">
-                  You will review and confirm your spelling on the next step before submitting.
-                </p>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                    Student Name <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={studentName}
+                    disabled={submitting}
+                    onChange={(e) => {
+                      setStudentName(e.target.value);
+                      if (formError) setFormError('');
+                    }}
+                    placeholder="SOUNG VICHKA"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.03)] focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 outline-none transition"
+                  />
+                </div>
+
+                {isValidStudentId(normalizedInputId) && (
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5 flex items-center gap-3">
+                    <Avatar
+                      src={activePhotoUrl}
+                      name={studentName || normalizedInputId}
+                      seed={normalizedInputId}
+                      size="md"
+                      editable
+                      onPhotoChange={handleSaveStudentPhoto}
+                      uploadTitle="Upload your profile photo"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-slate-800 truncate">
+                        {studentName.trim() || normalizedInputId}
+                      </p>
+                      <button
+                        type="button"
+                        disabled={uploadingPhoto}
+                        onClick={() => photoInputRef.current?.click()}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#0b63f6] hover:underline"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>
+                          {uploadingPhoto
+                            ? 'Uploading…'
+                            : activePhotoUrl
+                            ? 'Change profile photo'
+                            : 'Add profile photo'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             <button
               type="submit"
               disabled={submitting || (usesClassList && !confirmedStudent)}
-              className="w-full py-3.5 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-semibold rounded-xl shadow-md shadow-indigo-200 flex items-center justify-center gap-2 transition"
+              className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-[#0b63f6] via-[#2b5bf5] to-[#5b3df5] hover:from-[#0956d9] hover:to-[#4c2fe0] disabled:opacity-55 text-white text-sm font-bold shadow-[0_10px_24px_-6px_rgba(43,91,245,0.5)] flex items-center justify-center gap-2 transition"
             >
               <span>Review &amp; Verify Attendance</span>
               <ArrowRight className="w-4 h-4" />
             </button>
 
-            <div className="flex items-center justify-center gap-1.5 text-xs text-slate-400 pt-1">
-              <ShieldCheck className="w-4 h-4 text-emerald-600" />
-              <span>One submission allowed per student ID</span>
+            <div className="flex items-center justify-center gap-1.5 text-xs text-slate-500 pt-0.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-[#10b981]" />
+              <span>One verified submission per student ID</span>
             </div>
           </form>
         )}

@@ -12,6 +12,7 @@ import { buildOrderedAttendanceRows, generateAttendanceCSV, generatePeriodAttend
 import { formatDateOnly, getMonthBounds, getWeekBounds, isWithinBounds } from '../src/utils/dateUtils.js';
 import { DEFAULT_CLASS_STUDENTS } from '../src/data/defaultClassRoster.js';
 import { generateQrMatrix } from '../src/utils/qrCode.js';
+import { isValidPhotoUrl } from '../src/utils/imageUtils.js';
 import { createLocalApiHandler } from '../server/localApiPlugin.js';
 
 const header = ['Student ID', 'Full Name'];
@@ -658,6 +659,473 @@ test('supports 6-char join codes, auto-late, excused status, list editing, and b
     assert.equal(restoreRes.status, 200);
     assert.equal(restoreRes.data.sessions_count, 1);
     assert.equal(restoreRes.data.attendance_count, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('supports admin profile photos and classmate photo lookup and upload on check-in', async () => {
+  const samplePhoto1 = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA==';
+  const samplePhoto2 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  assert.equal(isValidPhotoUrl(samplePhoto1), true);
+  assert.equal(isValidPhotoUrl('javascript:alert(1)'), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'attendflow-photos-test-'));
+  const dbFilePath = path.join(tmpDir, 'attendflow.json');
+
+  const callApi = async (api, method, url, { body, cookie = '' } = {}) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.headers = cookie ? { cookie } : {};
+    req.destroy = () => {};
+    let statusCode = 200;
+    const headers = {};
+    let rawBody = '';
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(v) {
+        statusCode = v;
+      },
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v;
+      },
+      end(chunk = '') {
+        rawBody += String(chunk);
+      },
+    };
+    const p = api.handleHttpRequest(req, res, () => {});
+    if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+    req.emit('end');
+    await p;
+    const setCookie = headers['set-cookie'];
+    const nextCookie = Array.isArray(setCookie)
+      ? setCookie.map((c) => c.split(';')[0]).join('; ')
+      : cookie;
+    return {
+      status: statusCode,
+      data: rawBody ? JSON.parse(rawBody) : null,
+      cookie: nextCookie,
+    };
+  };
+
+  try {
+    const api = createLocalApiHandler({ dbFilePath });
+    const reg = await callApi(api, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Admin Vichka', email: 'admin@gicb.edu.kh', password: 'password123' },
+    });
+    const cookie = reg.cookie;
+
+    // Admin uploads profile photo, then updates display_name without losing photo
+    const savedAdminPhoto = await callApi(api, 'PUT', '/api/v1/attendflow/profile', {
+      cookie,
+      body: { photo_url: samplePhoto1 },
+    });
+    assert.equal(savedAdminPhoto.status, 200);
+    assert.equal(savedAdminPhoto.data.photo_url, samplePhoto1);
+
+    const updatedName = await callApi(api, 'PUT', '/api/v1/attendflow/profile', {
+      cookie,
+      body: { display_name: 'Admin Soung Vichka', total_expected_students: 32 },
+    });
+    assert.equal(updatedName.data.photo_url, samplePhoto1);
+
+    // Seed default 32-student list & upload classmate photo for E20240672
+    const lists = await callApi(api, 'GET', '/api/v1/attendflow/lists', { cookie });
+    const defaultListId = lists.data[0].id;
+
+    const bulkUpload = await callApi(api, 'POST', '/api/v1/attendflow/student-photos/bulk', {
+      cookie,
+      body: { photos: { e20240672: samplePhoto1 } },
+    });
+    assert.equal(bulkUpload.status, 200);
+    assert.equal(bulkUpload.data.updated_count, 1);
+
+    // Create open session with default 32-student list
+    const now = Date.now();
+    const sess = await callApi(api, 'POST', '/api/v1/attendflow/sessions', {
+      cookie,
+      body: {
+        title: 'GICB Session',
+        class_name: 'I3-GIC',
+        opens_at: new Date(now - 60_000).toISOString(),
+        closes_at: new Date(now + 3600_000).toISOString(),
+        roster_list_id: defaultListId,
+      },
+    });
+
+    // When classmate enters ID E20240672, lookup returns their photo immediately
+    const lookup = await callApi(
+      api,
+      'GET',
+      `/api/v1/attendflow/public/sessions/${sess.data.join_code}/students/e20240672`
+    );
+    assert.equal(lookup.status, 200);
+    assert.equal(lookup.data.student_name, 'SOUNG VICHKA');
+    assert.equal(lookup.data.photo_url, samplePhoto1);
+
+    // Classmate updates their own photo from the check-in screen
+    const selfPhoto = await callApi(
+      api,
+      'PUT',
+      `/api/v1/attendflow/public/sessions/${sess.data.join_code}/students/e20240672/photo`,
+      { body: { photo_url: samplePhoto2 } }
+    );
+    assert.equal(selfPhoto.status, 200);
+    assert.equal(selfPhoto.data.photo_url, samplePhoto2);
+
+    // Check-in record carries the updated photo_url
+    const checkIn = await callApi(
+      api,
+      'POST',
+      `/api/v1/attendflow/public/sessions/${sess.data.join_code}/check-in`,
+      { body: { student_id: 'e20240672', student_name: 'SOUNG VICHKA' } }
+    );
+    assert.equal(checkIn.status, 201);
+    assert.equal(checkIn.data.photo_url, samplePhoto2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('provisions 32 classmate accounts with ID password, Gmail linking, session check-in, and history', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'attendflow-classmates-test-'));
+  const dbFilePath = path.join(tmpDir, 'attendflow.json');
+
+  const callApi = async (api, method, url, { body, cookie = '' } = {}) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.headers = cookie ? { cookie } : {};
+    req.destroy = () => {};
+    let statusCode = 200;
+    const headers = {};
+    let rawBody = '';
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(v) {
+        statusCode = v;
+      },
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v;
+      },
+      end(chunk = '') {
+        rawBody += String(chunk);
+      },
+    };
+    const p = api.handleHttpRequest(req, res, () => {});
+    if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+    req.emit('end');
+    await p;
+    const setCookie = headers['set-cookie'];
+    const nextCookie = Array.isArray(setCookie)
+      ? setCookie.map((c) => c.split(';')[0]).join('; ')
+      : cookie;
+    return {
+      status: statusCode,
+      data: rawBody ? JSON.parse(rawBody) : null,
+      cookie: nextCookie,
+    };
+  };
+
+  try {
+    const api = createLocalApiHandler({ dbFilePath });
+
+    // 1. Classmate logs in immediately with Student ID as both ID and password (case-insensitive)
+    const badLogin = await callApi(api, 'POST', '/api/v1/student/auth/login', {
+      body: { login_id: 'e20240672', password: 'wrongpassword' },
+    });
+    assert.equal(badLogin.status, 401);
+
+    const loginById = await callApi(api, 'POST', '/api/v1/student/auth/login', {
+      body: { login_id: 'e20240672', password: 'e20240672' },
+    });
+    assert.equal(loginById.status, 200);
+    assert.equal(loginById.data.student.student_id, 'E20240672');
+    assert.equal(loginById.data.student.student_name, 'SOUNG VICHKA');
+    const studentCookie = loginById.cookie;
+
+    // 2. Classmate sets their new Gmail address, then logs in using their new Gmail!
+    const updatedGmail = await callApi(api, 'PUT', '/api/v1/student/profile', {
+      cookie: studentCookie,
+      body: { email: 'soungvichka58@gmail.com' },
+    });
+    assert.equal(updatedGmail.status, 200);
+    assert.equal(updatedGmail.data.email, 'soungvichka58@gmail.com');
+
+    const loginByGmail = await callApi(api, 'POST', '/api/v1/student/auth/login', {
+      body: { login_id: 'soungvichka58@gmail.com', password: 'E20240672' },
+    });
+    assert.equal(loginByGmail.status, 200);
+    assert.equal(loginByGmail.data.student.student_id, 'E20240672');
+
+    // 3. Admin creates two sessions; classmate views them & submits attendance for Lecture 1
+    const adminReg = await callApi(api, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Admin', email: 'admin@gicb.edu.kh', password: 'password123' },
+    });
+    const adminCookie = adminReg.cookie;
+    const lists = await callApi(api, 'GET', '/api/v1/attendflow/lists', { cookie: adminCookie });
+    const defaultListId = lists.data[0].id;
+
+    const now = Date.now();
+    const s1 = await callApi(api, 'POST', '/api/v1/attendflow/sessions', {
+      cookie: adminCookie,
+      body: {
+        title: 'Lecture 1',
+        class_name: 'GICB',
+        opens_at: new Date(now - 60_000).toISOString(),
+        closes_at: new Date(now + 3600_000).toISOString(),
+        roster_list_id: defaultListId,
+      },
+    });
+    const s2 = await callApi(api, 'POST', '/api/v1/attendflow/sessions', {
+      cookie: adminCookie,
+      body: {
+        title: 'Lecture 2',
+        class_name: 'GICB',
+        opens_at: new Date(now - 7200_000).toISOString(),
+        closes_at: new Date(now - 3600_000).toISOString(),
+        roster_list_id: defaultListId,
+      },
+    });
+    assert.equal(s1.status, 201);
+    assert.equal(s2.status, 201);
+
+    const submitFromAccount = await callApi(
+      api,
+      'POST',
+      `/api/v1/student/sessions/${s1.data.id}/check-in`,
+      { cookie: loginByGmail.cookie }
+    );
+    assert.equal(submitFromAccount.status, 201);
+    assert.equal(submitFromAccount.data.student_id, 'E20240672');
+
+    // 4. Classmate sees session-by-session history (Lecture 1 Present, Lecture 2 null)
+    const historyRes = await callApi(api, 'GET', '/api/v1/student/sessions', {
+      cookie: loginByGmail.cookie,
+    });
+    assert.equal(historyRes.status, 200);
+    assert.equal(historyRes.data.sessions.length, 2);
+    const lec1 = historyRes.data.sessions.find((x) => x.id === s1.data.id);
+    const lec2 = historyRes.data.sessions.find((x) => x.id === s2.data.id);
+    assert.equal(lec1.my_attendance.status_type, 'present');
+    assert.equal(lec2.my_attendance, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('enforces anti-proxy device lock, classmate leave request approval to Excused, and cloud DB status', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'attendflow-upgrades-test-'));
+  const dbFilePath = path.join(tmpDir, 'attendflow.json');
+
+  const mergeCookies = (existingCookie, setCookieHeader) => {
+    const map = new Map();
+    for (const part of String(existingCookie || '').split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) map.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+    }
+    if (Array.isArray(setCookieHeader)) {
+      for (const item of setCookieHeader) {
+        const kv = item.split(';')[0];
+        const idx = kv.indexOf('=');
+        if (idx > 0) {
+          const k = kv.slice(0, idx).trim();
+          const v = kv.slice(idx + 1).trim();
+          if (v) map.set(k, v);
+          else map.delete(k);
+        }
+      }
+    }
+    return Array.from(map.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  };
+
+  const callApi = async (api, method, url, { body, cookie = '' } = {}) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.headers = cookie ? { cookie } : {};
+    req.destroy = () => {};
+    let statusCode = 200;
+    const headers = {};
+    let rawBody = '';
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(v) {
+        statusCode = v;
+      },
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v;
+      },
+      end(chunk = '') {
+        rawBody += String(chunk);
+      },
+    };
+    const p = api.handleHttpRequest(req, res, () => {});
+    if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+    req.emit('end');
+    await p;
+    return {
+      status: statusCode,
+      data: rawBody ? JSON.parse(rawBody) : null,
+      cookie: mergeCookies(cookie, headers['set-cookie']),
+    };
+  };
+
+  try {
+    const api = createLocalApiHandler({ dbFilePath, cloudEnv: {} });
+
+    // Register Admin & create open session with default 32-classmate list
+    const adminReg = await callApi(api, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Admin GICB', email: 'admin@gicb.edu.kh', password: 'password123' },
+    });
+    const adminCookie = adminReg.cookie;
+
+    // Cloud storage status defaults to local_only when env vars are unset
+    const stStatus = await callApi(api, 'GET', '/api/v1/attendflow/storage-status', {
+      cookie: adminCookie,
+    });
+    assert.equal(stStatus.status, 200);
+    assert.equal(stStatus.data.provider, 'local_only');
+    assert.equal(stStatus.data.cloud_configured, false);
+
+    const lists = await callApi(api, 'GET', '/api/v1/attendflow/lists', { cookie: adminCookie });
+    const listId = lists.data[0].id;
+    const now = Date.now();
+
+    const sess = await callApi(api, 'POST', '/api/v1/attendflow/sessions', {
+      cookie: adminCookie,
+      body: {
+        title: 'Software Engineering W4',
+        class_name: 'GICB',
+        opens_at: new Date(now - 60_000).toISOString(),
+        closes_at: new Date(now + 3600_000).toISOString(),
+        roster_list_id: listId,
+        prevent_buddy_checkin: true,
+      },
+    });
+    assert.equal(sess.status, 201);
+    assert.equal(sess.data.prevent_buddy_checkin, true);
+
+    // 1. Anti-Proxy ("Buddy Check-In") Test on same phone browser:
+    // Student A (E20240672) logs in and checks in on phoneCookie
+    const loginA = await callApi(api, 'POST', '/api/v1/student/auth/login', {
+      body: { login_id: 'E20240672', password: 'E20240672' },
+    });
+    assert.equal(loginA.status, 200);
+    let phoneCookie = loginA.cookie;
+    assert.equal(phoneCookie.includes('attendflow_device_id='), true);
+
+    const checkInA = await callApi(
+      api,
+      'POST',
+      `/api/v1/student/sessions/${sess.data.id}/check-in`,
+      { cookie: phoneCookie, body: { device_token: 'dev_samephone123456789' } }
+    );
+    assert.equal(checkInA.status, 201);
+    phoneCookie = checkInA.cookie;
+
+    // Student A logs out on that phone, and Friend B (E20240435) logs in on the SAME phone
+    const logoutA = await callApi(api, 'POST', '/api/v1/student/auth/logout', {
+      cookie: phoneCookie,
+    });
+    assert.equal(logoutA.status, 204);
+    phoneCookie = logoutA.cookie;
+    // Device cookie remains intact across student logout
+    assert.equal(phoneCookie.includes('attendflow_device_id='), true);
+
+    const loginB = await callApi(api, 'POST', '/api/v1/student/auth/login', {
+      cookie: phoneCookie,
+      body: { login_id: 'E20240435', password: 'E20240435' },
+    });
+    assert.equal(loginB.status, 200);
+    phoneCookie = loginB.cookie;
+
+    // Friend B tries to submit attendance from Student A's phone -> BLOCKED 403!
+    const buddyAttempt = await callApi(
+      api,
+      'POST',
+      `/api/v1/student/sessions/${sess.data.id}/check-in`,
+      { cookie: phoneCookie, body: { device_token: 'dev_samephone123456789' } }
+    );
+    assert.equal(buddyAttempt.status, 403);
+    assert.equal(buddyAttempt.data.error.code, 'device_already_used');
+
+    // Public QR form on the same phone is ALSO blocked for Friend B
+    const buddyPublicAttempt = await callApi(
+      api,
+      'POST',
+      `/api/v1/attendflow/public/sessions/${sess.data.join_code}/check-in`,
+      {
+        cookie: phoneCookie,
+        body: { student_id: 'E20240435', device_token: 'dev_samephone123456789' },
+      }
+    );
+    assert.equal(buddyPublicAttempt.status, 403);
+    assert.equal(buddyPublicAttempt.data.error.code, 'device_already_used');
+
+    // 2. Leave / Permission Request Workflow:
+    // Classmate C (E20241358) logs in on their own phone and submits a Sick Leave request
+    const loginC = await callApi(api, 'POST', '/api/v1/student/auth/login', {
+      body: { login_id: 'E20241358', password: 'E20241358' },
+    });
+    assert.equal(loginC.status, 200);
+    const cookieC = loginC.cookie;
+
+    const leaveSubmit = await callApi(
+      api,
+      'POST',
+      `/api/v1/student/sessions/${sess.data.id}/leave-request`,
+      {
+        cookie: cookieC,
+        body: {
+          reason_type: 'sick',
+          reason_text: 'Hospital visit for dengue fever checkup',
+        },
+      }
+    );
+    assert.equal(leaveSubmit.status, 201);
+    assert.equal(leaveSubmit.data.status, 'pending');
+
+    // Admin sees pending leave request in inbox and approves it
+    const adminInbox = await callApi(api, 'GET', '/api/v1/attendflow/leave-requests', {
+      cookie: adminCookie,
+    });
+    assert.equal(adminInbox.status, 200);
+    assert.equal(adminInbox.data.length, 1);
+    assert.equal(adminInbox.data[0].student_id, 'E20241358');
+
+    const approvedRes = await callApi(
+      api,
+      'PATCH',
+      `/api/v1/attendflow/leave-requests/${leaveSubmit.data.id}`,
+      {
+        cookie: adminCookie,
+        body: { status: 'approved', reviewer_note: 'Get well soon!' },
+      }
+    );
+    assert.equal(approvedRes.status, 200);
+    assert.equal(approvedRes.data.leave_request.status, 'approved');
+    assert.equal(approvedRes.data.attendance_record.status_type, 'excused');
+
+    // Classmate C now sees both Excused attendance and Approved leave request on their session history!
+    const historyC = await callApi(api, 'GET', '/api/v1/student/sessions', {
+      cookie: cookieC,
+    });
+    assert.equal(historyC.status, 200);
+    const cSess = historyC.data.sessions.find((x) => x.id === sess.data.id);
+    assert.equal(cSess.my_attendance.status_type, 'excused');
+    assert.equal(cSess.my_leave_request.status, 'approved');
+    assert.equal(cSess.my_leave_request.reviewer_note, 'Get well soon!');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

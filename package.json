@@ -7,7 +7,11 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "start": "node server/index.js",
     "test": "node --test tests/attendance.test.js"
+  },
+  "engines": {
+    "node": ">=18.17"
   },
   "dependencies": {
     "lucide-react": "^0.436.0",

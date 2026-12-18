@@ -268,7 +268,7 @@ const SessionsList = () => {
         </div>
       </div>
 
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
         {loading ? (
           <div className="p-12 flex justify-center">
             <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
@@ -365,10 +365,24 @@ const SessionsList = () => {
                         )}
                       </td>
                       <td className="py-3.5 px-4 tabular-nums">
-                        <span className="font-semibold text-slate-900">{count}</span>
-                        {expected > 0 && (
-                          <span className="text-slate-400"> / {expected}</span>
-                        )}
+                        <div className="space-y-1">
+                          <div>
+                            <span className="font-bold text-slate-900">{count}</span>
+                            {expected > 0 && (
+                              <span className="text-slate-400"> / {expected}</span>
+                            )}
+                          </div>
+                          {expected > 0 && (
+                            <div className="h-1.5 w-20 rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-blue-600"
+                                style={{
+                                  width: `${Math.min(100, Math.round((count / expected) * 100))}%`,
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3.5 px-4 text-xs text-slate-500 space-y-0.5 tabular-nums">
                         <div>Opens: {formatDateTime(session.opensAt)}</div>
@@ -376,7 +390,7 @@ const SessionsList = () => {
                       </td>
                       <td className="py-3.5 px-4">
                         <span
-                          className={`inline-flex px-2.5 py-1 rounded-full text-xs font-semibold ${
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${
                             computed === 'open'
                               ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                               : computed === 'scheduled'
@@ -384,6 +398,9 @@ const SessionsList = () => {
                               : 'bg-slate-100 text-slate-600'
                           }`}
                         >
+                          {computed === 'open' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          )}
                           {computed.toUpperCase()}
                         </span>
                       </td>

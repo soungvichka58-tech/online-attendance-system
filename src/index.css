@@ -6,4 +6,57 @@
   body {
     font-family: 'Inter', 'Noto Sans Khmer', system-ui, -apple-system, sans-serif;
   }
+
+  h1, h2, h3 {
+    font-family: 'Plus Jakarta Sans', 'Inter', 'Noto Sans Khmer', system-ui, sans-serif;
+    letter-spacing: -0.015em;
+  }
+}
+
+.bg-gic-workspace {
+  background-color: #f4f7fb;
+  background-image:
+    radial-gradient(at 0% 0%, rgba(37, 99, 235, 0.07) 0px, transparent 48%),
+    radial-gradient(at 100% 0%, rgba(79, 70, 229, 0.06) 0px, transparent 45%),
+    radial-gradient(at 50% 100%, rgba(14, 165, 233, 0.05) 0px, transparent 50%);
+}
+
+.bg-gic-hero {
+  background-color: #0e2242;
+  background-image:
+    radial-gradient(at 15% 20%, rgba(59, 130, 246, 0.35) 0px, transparent 55%),
+    radial-gradient(at 88% 80%, rgba(99, 102, 241, 0.35) 0px, transparent 52%),
+    linear-gradient(135deg, #0b1b36 0%, #173468 55%, #1d4ed8 100%);
+}
+
+.bg-gic-student-canvas {
+  background-color: #ebf2ff;
+  background-image:
+    radial-gradient(circle at 72% 18%, rgba(125, 211, 252, 0.55) 0px, transparent 36%),
+    radial-gradient(circle at 28% 85%, rgba(165, 180, 252, 0.50) 0px, transparent 38%),
+    linear-gradient(180deg, #eff5ff 0%, #e6eeff 100%);
+}
+
+.bg-dot-grid {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.14) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* Clean custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.65);
 }

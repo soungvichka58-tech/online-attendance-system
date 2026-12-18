@@ -50,6 +50,7 @@ import {
 import { normalizeStudentId, sortAttendanceRecords } from '../../utils/roster';
 import { emptyLocationSettings } from '../../utils/sessionRestrictions';
 import { DEFAULT_CLASS_STUDENTS } from '../../data/defaultClassRoster';
+import Avatar from '../../components/Avatar';
 import toast from 'react-hot-toast';
 
 const AttendanceRecords = () => {
@@ -705,7 +706,17 @@ const AttendanceRecords = () => {
                       <td className="py-2.5 px-3 font-mono text-xs sm:text-sm font-semibold text-slate-900">
                         {row.studentId}
                       </td>
-                      <td className="py-2.5 px-3 font-medium text-slate-900">{row.studentName}</td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        <div className="flex items-center gap-2">
+                          <Avatar
+                            src={row.photoUrl}
+                            name={row.studentName}
+                            seed={row.studentId}
+                            size="xs"
+                          />
+                          <span>{row.studentName}</span>
+                        </div>
+                      </td>
                       {row.cells.map((cell) => {
                         const cellKey = `${cell.sessionId}::${row.studentId}`;
                         const isCellBusy = busyCell === cellKey;
@@ -791,7 +802,17 @@ const AttendanceRecords = () => {
                     <td className="py-3 px-4 font-mono font-semibold text-slate-900">
                       {rec.studentId}
                     </td>
-                    <td className="py-3 px-4 font-medium text-slate-900">{rec.studentName}</td>
+                    <td className="py-3 px-4 font-medium text-slate-900">
+                      <div className="flex items-center gap-2.5">
+                        <Avatar
+                          src={rec.photoUrl}
+                          name={rec.studentName}
+                          seed={rec.studentId}
+                          size="xs"
+                        />
+                        <span>{rec.studentName}</span>
+                      </div>
+                    </td>
                     {selectedSession === 'all' && (
                       <td className="py-3 px-4 text-xs text-slate-600">{rec.sessionTitle}</td>
                     )}

@@ -13,9 +13,11 @@ import {
   Clock,
   Pencil,
   QrCode,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import {
+  clearSessionDeviceLocks,
   fetchSession,
   fetchSessionAttendance,
   fetchStudentList,
@@ -24,6 +26,7 @@ import {
   removeStudentAttendance,
   renameSession,
   saveSession,
+  saveStudentPhoto,
   setSessionStatus,
   mapAttendance,
 } from '../../api/attendflow';
@@ -62,6 +65,7 @@ const SessionDetails = () => {
   const [opensAt, setOpensAt] = useState('');
   const [closesAt, setClosesAt] = useState('');
   const [lateAfterMinutes, setLateAfterMinutes] = useState('');
+  const [preventBuddyCheckin, setPreventBuddyCheckin] = useState(true);
   const [projectorOpen, setProjectorOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [rosterList, setRosterList] = useState(null);
@@ -109,6 +113,7 @@ const SessionDetails = () => {
       setClassName(data.className || '');
       setExpectedStudents(data.expectedStudents || 40);
       setLateAfterMinutes(data.lateAfterMinutes ? String(data.lateAfterMinutes) : '');
+      setPreventBuddyCheckin(data.preventBuddyCheckin !== false);
       if (data.opensAt) setOpensAt(toDateTimeLocalString(data.opensAt));
       if (data.closesAt) setClosesAt(toDateTimeLocalString(data.closesAt));
 
@@ -166,6 +171,7 @@ const SessionDetails = () => {
         opensAt: openDate,
         closesAt: closeDate,
         lateAfterMinutes: lateAfterMinutes ? Number(lateAfterMinutes) : null,
+        preventBuddyCheckin,
       };
       const saved = await saveSession({
         sessionId,
@@ -268,6 +274,31 @@ const SessionDetails = () => {
       toast.success(`Reset ${norm} to Not checked in`);
     } catch (err) {
       toast.error(err.message || 'Could not reset attendance.');
+    }
+  };
+
+  const handleUploadStudentPhoto = async (studentId, photoUrl) => {
+    const norm = normalizeStudentId(studentId);
+    try {
+      await saveStudentPhoto(norm, photoUrl);
+      setSavedRosterList((prev) =>
+        prev
+          ? {
+              ...prev,
+              students: prev.students.map((s) =>
+                normalizeStudentId(s.studentId) === norm ? { ...s, photoUrl } : s
+              ),
+            }
+          : prev
+      );
+      setRecords((prev) =>
+        prev.map((r) =>
+          normalizeStudentId(r.studentId) === norm ? { ...r, photoUrl } : r
+        )
+      );
+      toast.success(`Updated photo for ${norm}!`);
+    } catch (err) {
+      toast.error(err.message || 'Could not update student photo.');
     }
   };
 
@@ -376,8 +407,9 @@ const SessionDetails = () => {
         </div>
       </div>
 
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+      <div className="relative rounded-3xl bg-gic-hero text-white shadow-xl p-5 sm:p-6 space-y-4 overflow-hidden">
+        <div className="pointer-events-none absolute inset-0 bg-dot-grid opacity-45" />
+        <div className="relative flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-white/15">
           {editingHeaderTitle ? (
             <div className="flex items-center gap-2 flex-1 max-w-md">
               <input
@@ -390,12 +422,12 @@ const SessionDetails = () => {
                   if (e.key === 'Escape') setEditingHeaderTitle(false);
                 }}
                 placeholder="Enter session / subject name…"
-                className="flex-1 px-3 py-1.5 rounded-xl border border-indigo-400 text-base font-bold text-slate-900 focus:ring-2 focus:ring-indigo-600 outline-none"
+                className="flex-1 px-3 py-1.5 rounded-xl border border-blue-300 bg-white text-base font-bold text-slate-900 outline-none"
               />
               <button
                 type="button"
                 onClick={handleQuickRenameHeader}
-                className="p-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700"
+                className="p-2 rounded-xl bg-emerald-500 text-slate-950 hover:bg-emerald-400"
                 title="Save session name"
               >
                 <Check className="w-4 h-4" />
@@ -403,88 +435,98 @@ const SessionDetails = () => {
               <button
                 type="button"
                 onClick={() => setEditingHeaderTitle(false)}
-                className="p-2 rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50"
+                className="p-2 rounded-xl bg-white/15 text-white hover:bg-white/25"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
           ) : (
-            <div className="flex items-center gap-2 min-w-0">
-              <h1 className="text-xl font-bold text-slate-900 truncate">{session.title}</h1>
+            <div className="flex items-center gap-3 min-w-0">
+              <img
+                src="/gic-logo.jpg"
+                alt="GICB logo"
+                className="w-10 h-10 rounded-full object-cover bg-white p-0.5 shadow-md shrink-0"
+              />
+              <h1 className="text-xl sm:text-2xl font-extrabold text-white truncate">
+                {session.title}
+              </h1>
               <button
                 type="button"
                 onClick={() => {
                   setHeaderTitleDraft(session.title || '');
                   setEditingHeaderTitle(true);
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold text-indigo-600 hover:bg-indigo-50 transition"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-white/15 hover:bg-white/25 text-blue-100 transition"
               >
                 <Pencil className="w-3.5 h-3.5" />
                 <span>Rename</span>
               </button>
             </div>
           )}
-          <span className="text-xs font-medium text-slate-500">
-            Class: <strong className="text-slate-700">{session.className}</strong>
+          <span className="text-xs font-semibold text-blue-100 bg-white/10 px-3 py-1 rounded-full border border-white/15">
+            Class: <strong className="text-white">{session.className}</strong>
           </span>
         </div>
 
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-indigo-600">
-              Student Check-In Link
-            </span>
-            <span
-              className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                computedStatus === 'open'
-                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                  : computedStatus === 'scheduled'
-                  ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                  : 'bg-slate-100 text-slate-600'
-              }`}
-            >
-              {computedStatus.toUpperCase()}
-            </span>
-            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
-              <Clock className="w-3.5 h-3.5" />
-              {getSessionTimeHint(session)}
-            </span>
-            {session.joinCode && (
-              <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 border border-indigo-200 font-mono text-xs font-bold text-indigo-700">
-                Code: {session.joinCode.slice(0, 3)} {session.joinCode.slice(3)}
+        <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold uppercase tracking-wider text-sky-300">
+                Student Check-In Link
               </span>
-            )}
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                  computedStatus === 'open'
+                    ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-300/30'
+                    : computedStatus === 'scheduled'
+                    ? 'bg-amber-400/20 text-amber-200 border border-amber-300/30'
+                    : 'bg-white/15 text-slate-200'
+                }`}
+              >
+                {computedStatus === 'open' && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-ping" />
+                )}
+                {computedStatus.toUpperCase()}
+              </span>
+              <span className="inline-flex items-center gap-1 text-xs text-blue-100/90">
+                <Clock className="w-3.5 h-3.5 text-sky-300" />
+                {getSessionTimeHint(session)}
+              </span>
+              {session.joinCode && (
+                <span className="px-2.5 py-0.5 rounded-lg bg-white text-blue-950 font-mono text-xs font-extrabold shadow-sm">
+                  Code: {session.joinCode.slice(0, 3)} {session.joinCode.slice(3)}
+                </span>
+              )}
+            </div>
+            <p className="text-sm font-mono text-blue-100 break-all">{shareableLink}</p>
           </div>
-          <p className="text-sm font-mono text-slate-700 break-all">{shareableLink}</p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            onClick={() => {
-              navigator.clipboard.writeText(shareableLink);
-              toast.success('Student check-in link copied!');
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition"
-          >
-            <Copy className="w-4 h-4" />
-            <span>Copy Link</span>
-          </button>
-          <a
-            href={shareableLink}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-sm font-semibold transition"
-            title="Open Student Form"
-          >
-            <span>Open</span>
-            <ExternalLink className="w-4 h-4" />
-          </a>
-        </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => {
+                navigator.clipboard.writeText(shareableLink);
+                toast.success('Student check-in link copied!');
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-blue-50 text-blue-950 text-sm font-bold shadow-md transition"
+            >
+              <Copy className="w-4 h-4 text-blue-600" />
+              <span>Copy Link</span>
+            </button>
+            <a
+              href={shareableLink}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-white text-sm font-semibold transition"
+              title="Open Student Form"
+            >
+              <span>Open</span>
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          </div>
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 h-fit">
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-6 h-fit">
           <h2 className="font-bold text-slate-900 mb-4">Session Settings</h2>
           <form onSubmit={handleSaveChanges} className="space-y-4">
             <div>
@@ -566,6 +608,49 @@ const SessionDetails = () => {
                 <option value="45">45 minutes after open</option>
               </select>
             </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preventBuddyCheckin}
+                  onChange={(e) => setPreventBuddyCheckin(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <div className="text-xs">
+                  <span className="font-bold text-slate-800 inline-flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    Anti-Proxy Device Lock
+                  </span>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    1 device = 1 classmate per session.
+                  </p>
+                </div>
+              </label>
+
+              {(session.deviceLockCount ?? 0) > 0 && (
+                <div className="flex items-center justify-between pt-2 border-t border-slate-200/80 text-[11px]">
+                  <span className="text-slate-500">
+                    {session.deviceLockCount} device token(s) locked
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const updated = await clearSessionDeviceLocks(sessionId);
+                        setSession((prev) => ({ ...prev, ...updated }));
+                        toast.success('Cleared device locks for this session.');
+                      } catch {
+                        toast.error('Could not reset device locks.');
+                      }
+                    }}
+                    className="font-bold text-indigo-600 hover:underline"
+                  >
+                    Reset Locks
+                  </button>
+                </div>
+              )}
+            </div>
             {rosterWarning && (
               <p role="alert" className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-800">
                 {rosterWarning}
@@ -608,6 +693,7 @@ const SessionDetails = () => {
             onManualCheckIn={handleManualCheckIn}
             onRemoveCheckIn={handleRemoveCheckIn}
             onMarkAllPresent={handleMarkAllPresent}
+            onUploadStudentPhoto={handleUploadStudentPhoto}
           />
         </div>
       </div>

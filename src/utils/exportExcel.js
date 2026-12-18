@@ -72,6 +72,7 @@ export function buildOrderedAttendanceRows(sessionData, attendanceRecords, optio
         listIndex: index,
         studentId: entry.studentId || '',
         studentName: entry.studentName || att?.studentName || '',
+        photoUrl: entry.photoUrl || att?.photoUrl || '',
         nameKh: entry.nameKh || '',
         group: entry.group || '',
         className: att?.className || defaultClass,
@@ -93,6 +94,7 @@ export function buildOrderedAttendanceRows(sessionData, attendanceRecords, optio
         listIndex: rosterStudents.length + idx,
         studentId: rec.studentId || '',
         studentName: rec.studentName || '',
+        photoUrl: rec.photoUrl || '',
         nameKh: '',
         group: '',
         className: rec.className || defaultClass,
@@ -110,6 +112,7 @@ export function buildOrderedAttendanceRows(sessionData, attendanceRecords, optio
       listIndex: index,
       studentId: rec.studentId || '',
       studentName: rec.studentName || '',
+      photoUrl: rec.photoUrl || '',
       nameKh: rec.nameKh || '',
       group: rec.group || '',
       className: rec.className || defaultClass,
@@ -271,6 +274,7 @@ export function buildPeriodAttendanceMatrix(students, sessions, attendanceRecord
       studentMap.set(normId, {
         studentId: normId,
         studentName: s.studentName || '',
+        photoUrl: s.photoUrl || '',
       });
     }
   }
@@ -280,7 +284,10 @@ export function buildPeriodAttendanceMatrix(students, sessions, attendanceRecord
       studentMap.set(normId, {
         studentId: normId,
         studentName: rec.studentName || '',
+        photoUrl: rec.photoUrl || '',
       });
+    } else if (normId && rec.photoUrl && !studentMap.get(normId).photoUrl) {
+      studentMap.get(normId).photoUrl = rec.photoUrl;
     }
   }
 
@@ -329,6 +336,7 @@ export function buildPeriodAttendanceMatrix(students, sessions, attendanceRecord
       no: idx + 1,
       studentId: student.studentId,
       studentName: student.studentName,
+      photoUrl: student.photoUrl || '',
       cells,
       presentCount,
       lateCount,

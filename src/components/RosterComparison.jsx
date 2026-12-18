@@ -17,6 +17,7 @@ import {
   exportAttendanceToExcel,
 } from '../utils/exportExcel';
 import { cleanText, isValidStudentId, normalizeStudentId } from '../utils/roster';
+import Avatar from './Avatar';
 import toast from 'react-hot-toast';
 
 const RosterComparison = ({
@@ -28,6 +29,7 @@ const RosterComparison = ({
   onManualCheckIn,
   onRemoveCheckIn,
   onMarkAllPresent,
+  onUploadStudentPhoto,
 }) => {
   const [filter, setFilter] = useState('all');
   const [sortBy, setSortBy] = useState('name');
@@ -157,7 +159,7 @@ const RosterComparison = ({
   const canExport = allRows.length > 0;
 
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden flex flex-col">
+    <section className="rounded-3xl border border-slate-200/90 bg-white shadow-sm overflow-hidden flex flex-col">
       <div className="p-5 border-b border-slate-100 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -224,9 +226,9 @@ const RosterComparison = ({
           </div>
         </div>
 
-        <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+        <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden">
           <div
-            className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-blue-600 transition-all duration-300"
             style={{ width: `${attendancePct}%` }}
           />
         </div>
@@ -367,15 +369,30 @@ const RosterComparison = ({
               {visibleRows.map((row) => {
                 const isBusy = busyStudentId === row.studentId;
                 return (
-                  <tr key={row.studentId} className="hover:bg-slate-50/80 transition">
-                    <td className="py-2.5 px-3.5 text-xs text-slate-500 tabular-nums">
+                  <tr key={row.studentId} className="hover:bg-blue-50/35 transition">
+                    <td className="py-2.5 px-3.5 text-xs text-slate-400 font-semibold tabular-nums">
                       {row.displayNo}
                     </td>
-                    <td className="py-2.5 px-3.5 font-mono text-xs sm:text-sm font-semibold text-slate-900">
+                    <td className="py-2.5 px-3.5 font-mono text-xs sm:text-sm font-bold text-blue-700">
                       {row.studentId}
                     </td>
-                    <td className="py-2.5 px-3.5 font-medium text-slate-900">
-                      {row.studentName}
+                    <td className="py-2.5 px-3.5 font-semibold text-slate-900">
+                      <div className="flex items-center gap-2.5">
+                        <Avatar
+                          src={row.photoUrl}
+                          name={row.studentName}
+                          seed={row.studentId}
+                          size="sm"
+                          editable={Boolean(onUploadStudentPhoto)}
+                          onPhotoChange={
+                            onUploadStudentPhoto
+                              ? (url) => onUploadStudentPhoto(row.studentId, url)
+                              : undefined
+                          }
+                          uploadTitle={`Upload photo for ${row.studentName}`}
+                        />
+                        <span>{row.studentName}</span>
+                      </div>
                     </td>
                     <td className="py-2.5 px-3.5 text-xs text-slate-600 tabular-nums whitespace-nowrap">
                       {row.submittedAtFormatted || ''}

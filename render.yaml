@@ -1,0 +1,21 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# In Render: New + > Blueprint > select this GitHub repo.
+services:
+  - type: web
+    name: gicb-attendance
+    runtime: node
+    # A persistent disk needs a paid instance (Starter). On the Free plan, remove the
+    # "disk" block below; the app still works but data resets on each redeploy/restart.
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: attendflow-data
+      mountPath: /var/data
+      sizeGB: 1

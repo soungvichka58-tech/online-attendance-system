@@ -10,6 +10,7 @@ import {
   PlusCircle,
   Layers,
   CalendarRange,
+  ShieldCheck,
 } from 'lucide-react';
 import { createSessionsBatch, saveSession } from '../../api/attendflow';
 import StudentListPicker from '../../components/StudentListPicker';
@@ -76,6 +77,7 @@ const CreateSession = () => {
   const [opensAt, setOpensAt] = useState(toDateTimeLocalString(now));
   const [closesAt, setClosesAt] = useState(toDateTimeLocalString(oneHourLater));
   const [lateAfterMinutes, setLateAfterMinutes] = useState('');
+  const [preventBuddyCheckin, setPreventBuddyCheckin] = useState(true);
   const [activePreset, setActivePreset] = useState(60);
 
   // Multiple session controls
@@ -179,6 +181,7 @@ const CreateSession = () => {
             opensAt: openDate,
             closesAt: closeDate,
             lateAfterMinutes: lateAfterMinutes ? Number(lateAfterMinutes) : null,
+            preventBuddyCheckin,
           },
         });
         setCreatedSessions([created]);
@@ -194,6 +197,7 @@ const CreateSession = () => {
             opensAt: item.opensAt,
             closesAt: item.closesAt,
             lateAfterMinutes: lateAfterMinutes ? Number(lateAfterMinutes) : null,
+            preventBuddyCheckin,
           })),
         });
         setCreatedSessions(createdList);
@@ -636,6 +640,24 @@ const CreateSession = () => {
                 <option value="30">Mark Late after 30 minutes</option>
               </select>
             </div>
+
+            <label className="flex items-start gap-3 p-3 rounded-xl border border-indigo-100 bg-white cursor-pointer">
+              <input
+                type="checkbox"
+                checked={preventBuddyCheckin}
+                onChange={(e) => setPreventBuddyCheckin(e.target.checked)}
+                className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <div className="text-xs">
+                <span className="font-bold text-slate-800 inline-flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  Anti-Proxy Device Lock (1 device = 1 classmate)
+                </span>
+                <p className="text-slate-500 mt-0.5">
+                  Blocks a phone or browser that already submitted attendance in this session from checking in another friend&apos;s ID.
+                </p>
+              </div>
+            </label>
           </div>
 
           <StudentListPicker

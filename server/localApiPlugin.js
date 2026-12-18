@@ -3,9 +3,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { cleanText, isValidStudentId, normalizeStudentId } from '../src/utils/roster.js';
 import { checkStudentLocation } from '../src/utils/location.js';
+import { isValidPhotoUrl } from '../src/utils/imageUtils.js';
 import { DEFAULT_CLASS_LIST_NAME, DEFAULT_CLASS_STUDENTS } from '../src/data/defaultClassRoster.js';
+import { createCloudSyncAdapter } from './cloudSync.js';
 
 const SESSION_COOKIE = 'attendflow_session';
+const STUDENT_SESSION_COOKIE = 'attendflow_student_session';
+const DEVICE_COOKIE = 'attendflow_device_id';
 const CSRF_COOKIE = 'csrf_token';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const JOIN_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -25,15 +29,31 @@ const generateUniqueJoinCode = (existingSessions) => {
 const defaultDb = () => ({
   users: [],
   sessionsByToken: {},
+  studentAccounts: {},
+  studentSessionsByToken: {},
   profiles: {},
+  studentPhotos: {},
   seededDefaultLists: {},
   lists: [],
   attendanceSessions: [],
   attendanceRecords: [],
+  leaveRequests: [],
+  deviceLocks: {},
+  deviceSecret: '',
 });
 
-export function createAttendFlowStore(dbFilePath) {
+export function createAttendFlowStore(dbFilePath, { cloudEnv } = {}) {
   let state = defaultDb();
+  const cloud = createCloudSyncAdapter(cloudEnv || process.env);
+  let cloudPushTimer = null;
+
+  const writeLocalDisk = () => {
+    if (!dbFilePath) return;
+    fs.mkdirSync(path.dirname(dbFilePath), { recursive: true });
+    const tmpFile = `${dbFilePath}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmpFile, dbFilePath);
+  };
 
   const load = () => {
     if (!dbFilePath || !fs.existsSync(dbFilePath)) return;
@@ -45,13 +65,37 @@ export function createAttendFlowStore(dbFilePath) {
     }
   };
 
-  const save = () => {
-    if (!dbFilePath) return;
-    fs.mkdirSync(path.dirname(dbFilePath), { recursive: true });
-    const tmpFile = `${dbFilePath}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
-    fs.renameSync(tmpFile, dbFilePath);
+  const scheduleCloudPush = () => {
+    if (!cloud.isConfigured) return;
+    clearTimeout(cloudPushTimer);
+    cloudPushTimer = setTimeout(() => {
+      cloud.pushState(state).catch(() => {});
+    }, 350);
+    if (typeof cloudPushTimer.unref === 'function') {
+      cloudPushTimer.unref();
+    }
   };
+
+  const save = () => {
+    writeLocalDisk();
+    scheduleCloudPush();
+  };
+
+  const initCloud = async () => {
+    if (!cloud.isConfigured) return false;
+    const remoteState = await cloud.pullState();
+    if (remoteState && typeof remoteState === 'object') {
+      state = { ...defaultDb(), ...state, ...remoteState };
+      writeLocalDisk();
+      return true;
+    }
+    // Seed remote DB with local state if remote row doesn't exist yet
+    await cloud.pushState(state);
+    return true;
+  };
+
+  const syncCloudNow = async () => cloud.pushState(state);
+  const getStorageStatus = () => cloud.getStatus(dbFilePath);
 
   load();
 
@@ -60,6 +104,9 @@ export function createAttendFlowStore(dbFilePath) {
       return state;
     },
     save,
+    initCloud,
+    syncCloudNow,
+    getStorageStatus,
   };
 }
 
@@ -126,15 +173,13 @@ const encodeWsCloseFrame = (code) => {
   return encodeWsFrame(0x08, payload);
 };
 
-export function createLocalApiHandler({ dbFilePath } = {}) {
-  const store = createAttendFlowStore(dbFilePath);
-  const wsClientsByUser = new Map(); // userId -> Set<net.Socket>
+export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
+  const store = createAttendFlowStore(dbFilePath, { cloudEnv });
+  const wsClientsByUser = new Map(); // teacher userId -> Set<net.Socket>
+  const wsClientsByStudent = new Map(); // normalized studentId -> Set<net.Socket>
 
-  const broadcastToUser = (userId, type, data) => {
-    const sockets = wsClientsByUser.get(userId);
+  const writeFrameToSocketSet = (sockets, frame) => {
     if (!sockets || sockets.size === 0) return;
-    const payload = Buffer.from(JSON.stringify({ type, data }), 'utf8');
-    const frame = encodeWsFrame(0x01, payload);
     for (const socket of sockets) {
       if (socket.destroyed) {
         sockets.delete(socket);
@@ -145,6 +190,30 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
           sockets.delete(socket);
         }
       }
+    }
+  };
+
+  const broadcastToUser = (userId, type, data) => {
+    const sockets = wsClientsByUser.get(userId);
+    if (!sockets || sockets.size === 0) return;
+    const payload = Buffer.from(JSON.stringify({ type, data }), 'utf8');
+    writeFrameToSocketSet(sockets, encodeWsFrame(0x01, payload));
+  };
+
+  const broadcastToStudent = (studentId, type, data) => {
+    const norm = normalizeStudentId(studentId);
+    const sockets = wsClientsByStudent.get(norm);
+    if (!sockets || sockets.size === 0) return;
+    const payload = Buffer.from(JSON.stringify({ type, data }), 'utf8');
+    writeFrameToSocketSet(sockets, encodeWsFrame(0x01, payload));
+  };
+
+  const broadcastToAllStudents = (type, data) => {
+    if (wsClientsByStudent.size === 0) return;
+    const payload = Buffer.from(JSON.stringify({ type, data }), 'utf8');
+    const frame = encodeWsFrame(0x01, payload);
+    for (const sockets of wsClientsByStudent.values()) {
+      writeFrameToSocketSet(sockets, frame);
     }
   };
 
@@ -248,6 +317,7 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
     const attendanceCount = store.state.attendanceRecords.filter(
       (r) => r.session_id === session.id
     ).length;
+    const deviceLockCount = Object.keys(store.state.deviceLocks?.[session.id] || {}).length;
     return {
       id: session.id,
       join_code: joinCode,
@@ -259,6 +329,8 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
       status: session.status,
       created_at: session.created_at,
       late_after_minutes: session.late_after_minutes ?? null,
+      prevent_buddy_checkin: session.prevent_buddy_checkin !== false,
+      device_lock_count: deviceLockCount,
       requires_roster: Boolean(session.requires_roster),
       roster_count: session.roster_count ?? 0,
       roster_list_id: session.roster_list_id ?? null,
@@ -270,17 +342,262 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
     };
   };
 
+  // --- Anti-Proxy ("Buddy Check-In") Device Lock Helpers ---
+  const ensureDeviceSecret = () => {
+    if (!store.state.deviceSecret) {
+      store.state.deviceSecret = crypto.randomBytes(32).toString('hex');
+      store.save();
+    }
+    return store.state.deviceSecret;
+  };
+
+  const signDeviceId = (deviceId) => {
+    const sig = crypto
+      .createHmac('sha256', ensureDeviceSecret())
+      .update(deviceId)
+      .digest('hex')
+      .slice(0, 32);
+    return `${deviceId}.${sig}`;
+  };
+
+  const readVerifiedCookieDeviceId = (req) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const raw = cookies[DEVICE_COOKIE];
+    if (!raw || typeof raw !== 'string') return null;
+    const [deviceId, sig] = raw.split('.');
+    if (!deviceId || !sig || deviceId.length < 12) return null;
+    const expected = signDeviceId(deviceId).split('.')[1];
+    if (sig.length !== expected.length) return null;
+    const ok = crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+    return ok ? deviceId : null;
+  };
+
+  const buildDeviceSetCookieHeader = (deviceId) =>
+    `${DEVICE_COOKIE}=${encodeURIComponent(
+      signDeviceId(deviceId)
+    )}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000`;
+
+  const normalizeClientDeviceToken = (token) => {
+    const clean = String(token || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '');
+    return clean.length >= 12 && clean.length <= 80 ? `ct:${clean}` : null;
+  };
+
+  const checkAntiProxyDevice = (req, session, targetStudentId, rawClientToken) => {
+    const cookieDevId = readVerifiedCookieDeviceId(req);
+    const clientKey = normalizeClientDeviceToken(
+      rawClientToken || req.headers['x-device-token']
+    );
+    const normStudent = normalizeStudentId(targetStudentId);
+
+    if (session.prevent_buddy_checkin !== false) {
+      const locks = store.state.deviceLocks?.[session.id] || {};
+      const checkKeys = [
+        cookieDevId ? `ck:${cookieDevId}` : null,
+        clientKey,
+      ].filter(Boolean);
+
+      for (const k of checkKeys) {
+        const lockedBy = locks[k];
+        if (lockedBy && normalizeStudentId(lockedBy.student_id) !== normStudent) {
+          return {
+            allowed: false,
+            lockedByStudentId: lockedBy.student_id,
+          };
+        }
+      }
+    }
+
+    const effectiveCookieDevId = cookieDevId || crypto.randomBytes(16).toString('hex');
+    return {
+      allowed: true,
+      cookieDeviceId: effectiveCookieDevId,
+      needsSetCookie: !cookieDevId,
+      clientKey,
+    };
+  };
+
+  const commitAntiProxyDeviceLock = (res, session, studentId, studentName, checkResult) => {
+    if (!store.state.deviceLocks) store.state.deviceLocks = {};
+    if (!store.state.deviceLocks[session.id]) store.state.deviceLocks[session.id] = {};
+    const entry = {
+      student_id: normalizeStudentId(studentId),
+      student_name: cleanText(studentName),
+      locked_at: new Date().toISOString(),
+    };
+    if (checkResult.cookieDeviceId) {
+      store.state.deviceLocks[session.id][`ck:${checkResult.cookieDeviceId}`] = entry;
+    }
+    if (checkResult.clientKey) {
+      store.state.deviceLocks[session.id][checkResult.clientKey] = entry;
+    }
+    if (checkResult.needsSetCookie && checkResult.cookieDeviceId) {
+      res.setHeader('Set-Cookie', [buildDeviceSetCookieHeader(checkResult.cookieDeviceId)]);
+    }
+  };
+
+  const removeDeviceLocksForStudent = (sessionId, studentId) => {
+    const locks = store.state.deviceLocks?.[sessionId];
+    if (!locks) return;
+    const norm = normalizeStudentId(studentId);
+    for (const [k, v] of Object.entries(locks)) {
+      if (normalizeStudentId(v?.student_id) === norm) {
+        delete locks[k];
+      }
+    }
+  };
+
+  const formatLeaveRequestResponse = (lr) => ({
+    id: lr.id,
+    session_id: lr.session_id,
+    session_title: lr.session_title,
+    class_name: lr.class_name,
+    teacher_id: lr.teacher_id,
+    student_id: lr.student_id,
+    student_name: lr.student_name,
+    photo_url: getStudentPhoto(lr.student_id),
+    reason_type: lr.reason_type || 'sick',
+    reason_text: lr.reason_text || '',
+    attachment_url: lr.attachment_url || '',
+    status: lr.status || 'pending',
+    reviewer_note: lr.reviewer_note || '',
+    created_at: lr.created_at,
+    reviewed_at: lr.reviewed_at || null,
+  });
+
+  const getStudentPhoto = (studentId) => {
+    if (!store.state.studentPhotos) store.state.studentPhotos = {};
+    const norm = normalizeStudentId(studentId);
+    return store.state.studentPhotos[norm] || '';
+  };
+
+  const setStudentPhoto = (studentId, photoUrl) => {
+    if (!store.state.studentPhotos) store.state.studentPhotos = {};
+    const norm = normalizeStudentId(studentId);
+    if (!photoUrl) {
+      delete store.state.studentPhotos[norm];
+    } else {
+      store.state.studentPhotos[norm] = photoUrl;
+    }
+  };
+
+  const withStudentPhoto = (student) => ({
+    ...student,
+    photo_url: getStudentPhoto(student.student_id) || student.photo_url || '',
+  });
+
+  const withAttendancePhoto = (record) => ({
+    ...record,
+    photo_url: getStudentPhoto(record.student_id) || record.photo_url || '',
+  });
+
+  // Ensure all 32 default classmates (plus any roster students) have an account
+  // whose initial password is their Student ID.
+  const ensureStudentAccount = (studentId, studentName) => {
+    if (!store.state.studentAccounts) store.state.studentAccounts = {};
+    const normId = normalizeStudentId(studentId);
+    if (!isValidStudentId(normId)) return null;
+    const existing = store.state.studentAccounts[normId];
+    if (!existing) {
+      store.state.studentAccounts[normId] = {
+        student_id: normId,
+        student_name: cleanText(studentName) || normId,
+        email: '',
+        custom_password_hash: null,
+        created_at: new Date().toISOString(),
+      };
+      return store.state.studentAccounts[normId];
+    }
+    if (studentName && cleanText(studentName) && existing.student_name !== cleanText(studentName)) {
+      existing.student_name = cleanText(studentName);
+    }
+    return existing;
+  };
+
+  // Seed the 32 default classmates on startup if not yet present
+  (() => {
+    let added = false;
+    if (!store.state.studentAccounts) store.state.studentAccounts = {};
+    if (!store.state.studentSessionsByToken) store.state.studentSessionsByToken = {};
+    for (const s of DEFAULT_CLASS_STUDENTS) {
+      const norm = normalizeStudentId(s.studentId);
+      if (!store.state.studentAccounts[norm]) {
+        ensureStudentAccount(norm, s.studentName);
+        added = true;
+      }
+    }
+    for (const list of store.state.lists || []) {
+      if (list.deleted_at) continue;
+      for (const s of list.students || []) {
+        const norm = normalizeStudentId(s.student_id);
+        if (!store.state.studentAccounts[norm]) {
+          ensureStudentAccount(norm, s.student_name);
+          added = true;
+        }
+      }
+    }
+    if (added) store.save();
+  })();
+
+  const formatStudentAccountPublic = (acc) => ({
+    student_id: acc.student_id,
+    student_name: acc.student_name,
+    email: acc.email || '',
+    photo_url: getStudentPhoto(acc.student_id),
+    has_custom_password: Boolean(acc.custom_password_hash),
+  });
+
+  const getAuthenticatedStudent = (req) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[STUDENT_SESSION_COOKIE];
+    if (!token || !store.state.studentSessionsByToken) return null;
+    const studentId = store.state.studentSessionsByToken[token];
+    if (!studentId) return null;
+    return store.state.studentAccounts?.[studentId] || null;
+  };
+
+  const setStudentSessionCookie = (req, res, studentId) => {
+    if (!store.state.studentSessionsByToken) store.state.studentSessionsByToken = {};
+    const token = crypto.randomBytes(24).toString('hex');
+    const csrfToken = crypto.randomBytes(16).toString('hex');
+    const existingDeviceId = readVerifiedCookieDeviceId(req);
+    const cookiesToSet = [
+      `${STUDENT_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
+      `${CSRF_COOKIE}=${encodeURIComponent(csrfToken)}; Path=/; SameSite=Lax; Max-Age=2592000`,
+    ];
+    if (!existingDeviceId) {
+      cookiesToSet.push(buildDeviceSetCookieHeader(crypto.randomBytes(16).toString('hex')));
+    }
+    store.state.studentSessionsByToken[token] = studentId;
+    store.save();
+    res.setHeader('Set-Cookie', cookiesToSet);
+  };
+
+  const clearStudentSessionCookie = (req, res) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[STUDENT_SESSION_COOKIE];
+    if (token && store.state.studentSessionsByToken?.[token]) {
+      delete store.state.studentSessionsByToken[token];
+      store.save();
+    }
+    res.setHeader('Set-Cookie', [
+      `${STUDENT_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+    ]);
+  };
+
   const formatListSummary = (list, includeAllStudents = false) => {
     const sessionCount = store.state.attendanceSessions.filter(
       (s) => s.teacher_id === list.teacher_id && s.roster_list_id === list.id
     ).length;
+    const enrichedPreview = list.students.slice(0, 5).map(withStudentPhoto);
     return {
       id: list.id,
       name: list.name,
       student_count: list.students.length,
       created_at: list.created_at,
-      preview: list.students.slice(0, 5),
-      ...(includeAllStudents ? { students: list.students } : {}),
+      preview: enrichedPreview,
+      ...(includeAllStudents ? { students: list.students.map(withStudentPhoto) } : {}),
       session_count: sessionCount,
     };
   };
@@ -377,6 +694,413 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         return res.end();
       }
 
+      // --- CLASSMATE / STUDENT ACCOUNT ROUTES ---
+      if (pathname === '/api/v1/student/auth/me' && method === 'GET') {
+        const studentAcc = getAuthenticatedStudent(req);
+        if (!studentAcc) return sendError(res, 401, 'unauthorized', 'Not signed in as a student.');
+        return sendJson(res, 200, formatStudentAccountPublic(studentAcc));
+      }
+
+      if (pathname === '/api/v1/student/auth/login' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const rawLogin = String(body.login_id || body.email || body.student_id || '').trim();
+        const rawPassword = String(body.password || '');
+
+        if (!rawLogin || !rawPassword) {
+          return sendError(res, 400, 'missing_credentials', 'Enter your Student ID (or Gmail) and password.');
+        }
+
+        const accounts = Object.values(store.state.studentAccounts || {});
+        const normLoginId = normalizeStudentId(rawLogin);
+        const lowerLoginEmail = rawLogin.toLowerCase();
+
+        const account = accounts.find(
+          (acc) =>
+            acc.student_id === normLoginId ||
+            (acc.email && acc.email.toLowerCase() === lowerLoginEmail)
+        );
+
+        if (!account) {
+          return sendError(
+            res,
+            401,
+            'invalid_credentials',
+            'Student ID or Gmail not found in the class roster.'
+          );
+        }
+
+        const passwordValid = account.custom_password_hash
+          ? verifyPassword(rawPassword, account.custom_password_hash)
+          : normalizeStudentId(rawPassword) === account.student_id;
+
+        if (!passwordValid) {
+          return sendError(res, 401, 'invalid_credentials', 'Incorrect password.');
+        }
+
+        setStudentSessionCookie(req, res, account.student_id);
+        return sendJson(res, 200, { student: formatStudentAccountPublic(account) });
+      }
+
+      if (pathname === '/api/v1/student/auth/logout' && method === 'POST') {
+        clearStudentSessionCookie(req, res);
+        res.statusCode = 204;
+        return res.end();
+      }
+
+      if (pathname === '/api/v1/student/profile' && method === 'PUT') {
+        const studentAcc = getAuthenticatedStudent(req);
+        if (!studentAcc) return sendError(res, 401, 'unauthorized', 'Student sign-in required.');
+
+        const body = await readJsonBody(req);
+
+        if (body.email !== undefined) {
+          const nextEmail = String(body.email || '').trim().toLowerCase();
+          if (nextEmail) {
+            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+              return sendError(res, 400, 'invalid_email', 'Please enter a valid Gmail / email address.');
+            }
+            const duplicate = Object.values(store.state.studentAccounts || {}).some(
+              (acc) =>
+                acc.student_id !== studentAcc.student_id &&
+                acc.email &&
+                acc.email.toLowerCase() === nextEmail
+            );
+            if (duplicate) {
+              return sendError(res, 409, 'email_taken', 'This email is already linked to another classmate.');
+            }
+          }
+          studentAcc.email = nextEmail;
+        }
+
+        if (body.photo_url !== undefined) {
+          const candidatePhoto = body.photo_url ? String(body.photo_url) : '';
+          if (!isValidPhotoUrl(candidatePhoto)) {
+            return sendError(res, 400, 'invalid_photo', 'Invalid profile photo.');
+          }
+          setStudentPhoto(studentAcc.student_id, candidatePhoto);
+        }
+
+        if (body.new_password !== undefined && String(body.new_password).trim() !== '') {
+          const nextPw = String(body.new_password);
+          if (nextPw.length < 4) {
+            return sendError(res, 400, 'weak_password', 'Password must be at least 4 characters.');
+          }
+          studentAcc.custom_password_hash = hashPassword(nextPw);
+        }
+
+        store.save();
+        return sendJson(res, 200, formatStudentAccountPublic(studentAcc));
+      }
+
+      if (pathname === '/api/v1/student/sessions' && method === 'GET') {
+        const studentAcc = getAuthenticatedStudent(req);
+        if (!studentAcc) return sendError(res, 401, 'unauthorized', 'Student sign-in required.');
+
+        const sid = studentAcc.student_id;
+        const myRecordsBySession = new Map();
+        for (const rec of store.state.attendanceRecords || []) {
+          if (normalizeStudentId(rec.student_id) === sid) {
+            myRecordsBySession.set(rec.session_id, rec);
+          }
+        }
+        const myLeavesBySession = new Map();
+        for (const lr of store.state.leaveRequests || []) {
+          if (normalizeStudentId(lr.student_id) === sid) {
+            myLeavesBySession.set(lr.session_id, lr);
+          }
+        }
+
+        const eligibleSessions = (store.state.attendanceSessions || [])
+          .filter((sess) => {
+            if (myRecordsBySession.has(sess.id) || myLeavesBySession.has(sess.id)) return true;
+            if (!sess.requires_roster) return true;
+            const roster = resolveSessionRosterStudents(sess) || [];
+            return roster.some((s) => normalizeStudentId(s.student_id) === sid);
+          })
+          .sort(
+            (a, b) =>
+              new Date(b.opens_at || b.created_at) - new Date(a.opens_at || a.created_at)
+          )
+          .map((sess) => {
+            const myRec = myRecordsBySession.get(sess.id) || null;
+            const myLeave = myLeavesBySession.get(sess.id) || null;
+            return {
+              id: sess.id,
+              join_code: ensureSessionJoinCode(sess),
+              title: sess.title,
+              class_name: sess.class_name,
+              opens_at: sess.opens_at,
+              closes_at: sess.closes_at,
+              status: computePublicSessionStatus(sess),
+              late_after_minutes: sess.late_after_minutes ?? null,
+              prevent_buddy_checkin: sess.prevent_buddy_checkin !== false,
+              requires_location: Boolean(sess.requires_location),
+              location: sess.location ?? null,
+              radius_meters: sess.radius_meters ?? null,
+              my_attendance: myRec
+                ? {
+                    id: myRec.id,
+                    status_type: myRec.status_type || 'present',
+                    manual: Boolean(myRec.manual),
+                    submitted_at: myRec.submitted_at,
+                    distance_meters: myRec.distance_meters ?? null,
+                    accuracy_meters: myRec.accuracy_meters ?? null,
+                  }
+                : null,
+              my_leave_request: myLeave ? formatLeaveRequestResponse(myLeave) : null,
+            };
+          });
+
+        return sendJson(res, 200, {
+          student: formatStudentAccountPublic(studentAcc),
+          sessions: eligibleSessions,
+        });
+      }
+
+      if (pathname === '/api/v1/student/leave-requests' && method === 'GET') {
+        const studentAcc = getAuthenticatedStudent(req);
+        if (!studentAcc) return sendError(res, 401, 'unauthorized', 'Student sign-in required.');
+        const sid = studentAcc.student_id;
+        const items = (store.state.leaveRequests || [])
+          .filter((lr) => normalizeStudentId(lr.student_id) === sid)
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+          .map(formatLeaveRequestResponse);
+        return sendJson(res, 200, items);
+      }
+
+      const studentLeaveMatch = pathname.match(
+        /^\/api\/v1\/student\/sessions\/([^/]+)\/leave-request$/
+      );
+      if (studentLeaveMatch && method === 'POST') {
+        const studentAcc = getAuthenticatedStudent(req);
+        if (!studentAcc) return sendError(res, 401, 'unauthorized', 'Student sign-in required.');
+
+        const sessionKey = decodeURIComponent(studentLeaveMatch[1]);
+        const session = findSessionByIdOrCode(sessionKey);
+        if (!session) return sendError(res, 404, 'not_found', 'Attendance session not found.');
+
+        const sid = studentAcc.student_id;
+        if (session.requires_roster) {
+          const roster = resolveSessionRosterStudents(session) || [];
+          const listed = roster.some((s) => normalizeStudentId(s.student_id) === sid);
+          if (!listed) {
+            return sendError(
+              res,
+              403,
+              'not_on_list',
+              `Your ID (${sid}) is not assigned to ${session.class_name}.`
+            );
+          }
+        }
+
+        const body = await readJsonBody(req);
+        const allowedReasons = new Set(['sick', 'personal', 'academic', 'other']);
+        const reasonType = allowedReasons.has(body.reason_type) ? body.reason_type : 'sick';
+        const reasonText = cleanText(body.reason_text || '');
+        if (reasonText.length < 2 || reasonText.length > 500) {
+          return sendError(
+            res,
+            400,
+            'invalid_reason',
+            'Please provide a brief reason (2–500 characters).'
+          );
+        }
+
+        const attachmentUrl = body.attachment_url ? String(body.attachment_url) : '';
+        if (attachmentUrl && !isValidPhotoUrl(attachmentUrl)) {
+          return sendError(
+            res,
+            400,
+            'invalid_attachment',
+            'Supporting photo must be a valid JPG, PNG, or WebP image.'
+          );
+        }
+
+        if (!store.state.leaveRequests) store.state.leaveRequests = [];
+        const existing = store.state.leaveRequests.find(
+          (lr) => lr.session_id === session.id && normalizeStudentId(lr.student_id) === sid
+        );
+
+        if (existing && existing.status === 'approved') {
+          return sendError(
+            res,
+            409,
+            'already_approved',
+            'Your leave request for this session has already been approved.'
+          );
+        }
+
+        let targetRequest;
+        if (existing) {
+          existing.reason_type = reasonType;
+          existing.reason_text = reasonText;
+          if (body.attachment_url !== undefined) existing.attachment_url = attachmentUrl;
+          existing.status = 'pending';
+          existing.reviewer_note = '';
+          existing.reviewed_at = null;
+          existing.created_at = new Date().toISOString();
+          targetRequest = existing;
+        } else {
+          targetRequest = {
+            id: crypto.randomUUID(),
+            session_id: session.id,
+            session_title: session.title,
+            class_name: session.class_name,
+            teacher_id: session.teacher_id,
+            student_id: sid,
+            student_name: studentAcc.student_name,
+            reason_type: reasonType,
+            reason_text: reasonText,
+            attachment_url: attachmentUrl,
+            status: 'pending',
+            reviewer_note: '',
+            created_at: new Date().toISOString(),
+            reviewed_at: null,
+          };
+          store.state.leaveRequests.unshift(targetRequest);
+        }
+
+        store.save();
+        const formatted = formatLeaveRequestResponse(targetRequest);
+        broadcastToUser(session.teacher_id, 'attendflow.leave_request.created', formatted);
+        return sendJson(res, existing ? 200 : 201, formatted);
+      }
+
+      const studentCheckInMatch = pathname.match(
+        /^\/api\/v1\/student\/sessions\/([^/]+)\/check-in$/
+      );
+      if (studentCheckInMatch && method === 'POST') {
+        const studentAcc = getAuthenticatedStudent(req);
+        if (!studentAcc) return sendError(res, 401, 'unauthorized', 'Student sign-in required.');
+
+        const sessionKey = decodeURIComponent(studentCheckInMatch[1]);
+        const session = findSessionByIdOrCode(sessionKey);
+        if (!session) return sendError(res, 404, 'not_found', 'Attendance session not found.');
+
+        const pubStatus = computePublicSessionStatus(session);
+        if (pubStatus !== 'open') {
+          return sendError(
+            res,
+            403,
+            pubStatus === 'closed' ? 'session_closed' : 'session_not_open',
+            'This attendance session is not open right now.'
+          );
+        }
+
+        const sid = studentAcc.student_id;
+        if (session.requires_roster) {
+          const roster = resolveSessionRosterStudents(session) || [];
+          const listed = roster.find((s) => normalizeStudentId(s.student_id) === sid);
+          if (!listed) {
+            return sendError(
+              res,
+              403,
+              'not_on_list',
+              `Your ID (${sid}) is not assigned to ${session.class_name}.`
+            );
+          }
+        }
+
+        const duplicate = store.state.attendanceRecords.some(
+          (r) => r.session_id === session.id && normalizeStudentId(r.student_id) === sid
+        );
+        if (duplicate) {
+          return sendError(
+            res,
+            409,
+            'already_checked_in',
+            'You have already submitted attendance for this session.'
+          );
+        }
+
+        const body = await readJsonBody(req);
+
+        const antiProxy = checkAntiProxyDevice(req, session, sid, body.device_token);
+        if (!antiProxy.allowed) {
+          return sendError(
+            res,
+            403,
+            'device_already_used',
+            'Anti-proxy protection: This device was already used to submit attendance for another classmate in this session. Ask your Admin for manual check-in if needed.'
+          );
+        }
+
+        let verifiedLocation = null;
+        let accuracyMeters = null;
+        let distanceMeters = null;
+        let allowedRadiusMeters = null;
+
+        if (session.requires_location && session.location) {
+          if (!body.location || typeof body.location !== 'object') {
+            return sendError(
+              res,
+              400,
+              'location_required',
+              'Classroom GPS location is required for this session.'
+            );
+          }
+          try {
+            const locCheck = checkStudentLocation(
+              {
+                coords: {
+                  latitude: Number(body.location.latitude),
+                  longitude: Number(body.location.longitude),
+                  accuracy: Number(body.location.accuracy),
+                },
+              },
+              {
+                requiresLocation: true,
+                latitude: session.location.latitude,
+                longitude: session.location.longitude,
+                radiusMeters: session.radius_meters,
+              }
+            );
+            verifiedLocation = {
+              latitude: locCheck.latitude,
+              longitude: locCheck.longitude,
+            };
+            accuracyMeters = locCheck.accuracy;
+            distanceMeters = locCheck.distanceMeters;
+            allowedRadiusMeters = session.radius_meters;
+          } catch (locErr) {
+            return sendError(res, 403, 'location_out_of_range', locErr.message);
+          }
+        }
+
+        const nowMs = Date.now();
+        const lateThresholdMs =
+          Number(session.late_after_minutes) > 0
+            ? new Date(session.opens_at).getTime() + Number(session.late_after_minutes) * 60_000
+            : null;
+        const autoStatusType = lateThresholdMs && nowMs > lateThresholdMs ? 'late' : 'present';
+
+        const record = {
+          id: crypto.randomUUID(),
+          teacher_id: session.teacher_id,
+          session_id: session.id,
+          session_title: session.title,
+          class_name: session.class_name,
+          student_id: sid,
+          student_name: studentAcc.student_name,
+          submitted_at: new Date(nowMs).toISOString(),
+          status_type: autoStatusType,
+          manual: false,
+          location: verifiedLocation,
+          accuracy_meters: accuracyMeters,
+          distance_meters: distanceMeters,
+          allowed_radius_meters: allowedRadiusMeters,
+        };
+
+        store.state.attendanceRecords.unshift(record);
+        commitAntiProxyDeviceLock(res, session, sid, studentAcc.student_name, antiProxy);
+        store.save();
+
+        const enriched = withAttendancePhoto(record);
+        broadcastToUser(session.teacher_id, 'attendflow.attendance.created', enriched);
+        broadcastToStudent(sid, 'student.attendance.updated', enriched);
+        return sendJson(res, 201, enriched);
+      }
+
       // --- PUBLIC STUDENT CHECK-IN ROUTES ---
       const pubSessionMatch = pathname.match(/^\/api\/v1\/attendflow\/public\/sessions\/([^/]+)$/);
       if (pubSessionMatch && method === 'GET') {
@@ -426,7 +1150,67 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         if (!found) {
           return sendError(res, 404, 'not_on_list', `Student ID "${studentId}" is not on the class list.`);
         }
-        return sendJson(res, 200, found);
+        return sendJson(res, 200, withStudentPhoto(found));
+      }
+
+      const pubStudentPhotoMatch = pathname.match(
+        /^\/api\/v1\/attendflow\/public\/sessions\/([^/]+)\/students\/([^/]+)\/photo$/
+      );
+      if (pubStudentPhotoMatch && (method === 'GET' || method === 'PUT')) {
+        const sessionKey = decodeURIComponent(pubStudentPhotoMatch[1]);
+        const studentId = normalizeStudentId(decodeURIComponent(pubStudentPhotoMatch[2]));
+        const session = findSessionByIdOrCode(sessionKey);
+        if (!session) return sendError(res, 404, 'not_found', 'Attendance session not found.');
+
+        const pubStatus = computePublicSessionStatus(session);
+        if (pubStatus !== 'open') {
+          return sendError(
+            res,
+            403,
+            pubStatus === 'closed' ? 'session_closed' : 'session_not_open',
+            'This attendance session is not open.'
+          );
+        }
+        if (!isValidStudentId(studentId)) {
+          return sendError(res, 400, 'invalid_student_id', 'Invalid Student ID.');
+        }
+
+        if (method === 'GET') {
+          return sendJson(res, 200, {
+            student_id: studentId,
+            photo_url: getStudentPhoto(studentId),
+          });
+        }
+
+        if (session.requires_roster) {
+          const roster = resolveSessionRosterStudents(session) || [];
+          const listed = roster.some((s) => normalizeStudentId(s.student_id) === studentId);
+          if (!listed) {
+            return sendError(
+              res,
+              404,
+              'not_on_list',
+              `Student ID "${studentId}" is not on the class list.`
+            );
+          }
+        }
+
+        const body = await readJsonBody(req);
+        const nextPhoto = body.photo_url ? String(body.photo_url) : '';
+        if (!isValidPhotoUrl(nextPhoto)) {
+          return sendError(
+            res,
+            400,
+            'invalid_photo',
+            'Invalid image format or size. Upload a JPG, PNG, or WebP photo.'
+          );
+        }
+        setStudentPhoto(studentId, nextPhoto);
+        store.save();
+        return sendJson(res, 200, {
+          student_id: studentId,
+          photo_url: getStudentPhoto(studentId),
+        });
       }
 
       const pubCheckInMatch = pathname.match(
@@ -467,6 +1251,16 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
             409,
             'already_checked_in',
             `Student ID "${studentId}" has already submitted attendance for this session.`
+          );
+        }
+
+        const antiProxyPub = checkAntiProxyDevice(req, session, studentId, body.device_token);
+        if (!antiProxyPub.allowed) {
+          return sendError(
+            res,
+            403,
+            'device_already_used',
+            'Anti-proxy protection: This device was already used to submit attendance for another classmate in this session. Ask your Admin for manual check-in if needed.'
           );
         }
 
@@ -532,6 +1326,14 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
           }
         }
 
+        if (body.photo_url !== undefined) {
+          const candidatePhoto = body.photo_url ? String(body.photo_url) : '';
+          if (!isValidPhotoUrl(candidatePhoto)) {
+            return sendError(res, 400, 'invalid_photo', 'Invalid profile photo data.');
+          }
+          if (candidatePhoto) setStudentPhoto(studentId, candidatePhoto);
+        }
+
         const nowMs = Date.now();
         const lateThresholdMs =
           Number(session.late_after_minutes) > 0
@@ -557,10 +1359,13 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         };
 
         store.state.attendanceRecords.unshift(record);
+        commitAntiProxyDeviceLock(res, session, studentId, studentName, antiProxyPub);
         store.save();
 
-        broadcastToUser(session.teacher_id, 'attendflow.attendance.created', record);
-        return sendJson(res, 201, record);
+        const enrichedRecord = withAttendancePhoto(record);
+        broadcastToUser(session.teacher_id, 'attendflow.attendance.created', enrichedRecord);
+        broadcastToStudent(studentId, 'student.attendance.updated', enrichedRecord);
+        return sendJson(res, 201, enrichedRecord);
       }
 
       // --- AUTHENTICATED TEACHER ATTENDFLOW ROUTES ---
@@ -570,23 +1375,116 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
       }
 
       if (pathname === '/api/v1/attendflow/profile') {
+        const existingProfile = store.state.profiles[user.id] || {
+          display_name: user.full_name,
+          total_expected_students: 32,
+          photo_url: '',
+        };
         if (method === 'GET') {
-          const profile = store.state.profiles[user.id] || {
-            display_name: user.full_name,
-            total_expected_students: 40,
-          };
-          return sendJson(res, 200, profile);
+          return sendJson(res, 200, {
+            display_name: existingProfile.display_name || user.full_name,
+            total_expected_students: existingProfile.total_expected_students || 32,
+            photo_url: existingProfile.photo_url || '',
+          });
         }
         if (method === 'PUT') {
           const body = await readJsonBody(req);
+          let nextPhoto = existingProfile.photo_url || '';
+          if (body.photo_url !== undefined) {
+            const candidate = body.photo_url ? String(body.photo_url) : '';
+            if (!isValidPhotoUrl(candidate)) {
+              return sendError(res, 400, 'invalid_photo', 'Invalid profile photo.');
+            }
+            nextPhoto = candidate;
+          }
           const profile = {
-            display_name: cleanText(body.display_name) || user.full_name,
-            total_expected_students: Math.min(2000, Math.max(1, Number(body.total_expected_students) || 40)),
+            display_name:
+              body.display_name !== undefined
+                ? cleanText(body.display_name) || user.full_name
+                : existingProfile.display_name || user.full_name,
+            total_expected_students:
+              body.total_expected_students !== undefined
+                ? Math.min(2000, Math.max(1, Number(body.total_expected_students) || 32))
+                : existingProfile.total_expected_students || 32,
+            photo_url: nextPhoto,
           };
           store.state.profiles[user.id] = profile;
           store.save();
           return sendJson(res, 200, profile);
         }
+      }
+
+      if (pathname === '/api/v1/attendflow/student-photos' && method === 'GET') {
+        if (!store.state.studentPhotos) store.state.studentPhotos = {};
+        const accountsMeta = {};
+        for (const [sid, acc] of Object.entries(store.state.studentAccounts || {})) {
+          accountsMeta[sid] = {
+            email: acc.email || '',
+            has_custom_password: Boolean(acc.custom_password_hash),
+          };
+        }
+        return sendJson(res, 200, {
+          photos: store.state.studentPhotos,
+          accounts: accountsMeta,
+        });
+      }
+
+      const resetPwMatch = pathname.match(
+        /^\/api\/v1\/attendflow\/student-accounts\/([^/]+)\/reset-password$/
+      );
+      if (resetPwMatch && method === 'POST') {
+        const sid = normalizeStudentId(decodeURIComponent(resetPwMatch[1]));
+        const acc = store.state.studentAccounts?.[sid];
+        if (!acc) return sendError(res, 404, 'not_found', 'Student account not found.');
+        acc.custom_password_hash = null;
+        store.save();
+        return sendJson(res, 200, { student_id: sid, has_custom_password: false });
+      }
+
+      if (pathname === '/api/v1/attendflow/student-photos/bulk' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const incoming = body?.photos && typeof body.photos === 'object' ? body.photos : {};
+        const entries = Object.entries(incoming);
+        if (entries.length > 500) {
+          return sendError(res, 400, 'too_many_photos', 'Upload up to 500 photos per batch.');
+        }
+        let updatedCount = 0;
+        for (const [rawId, rawPhoto] of entries) {
+          const sid = normalizeStudentId(rawId);
+          if (!isValidStudentId(sid)) continue;
+          const photoStr = rawPhoto ? String(rawPhoto) : '';
+          if (!isValidPhotoUrl(photoStr)) {
+            return sendError(res, 400, 'invalid_photo', `Invalid photo data for "${sid}".`);
+          }
+          setStudentPhoto(sid, photoStr);
+          updatedCount += 1;
+        }
+        store.save();
+        return sendJson(res, 200, {
+          updated_count: updatedCount,
+          photos: store.state.studentPhotos || {},
+        });
+      }
+
+      const singlePhotoMatch = pathname.match(
+        /^\/api\/v1\/attendflow\/student-photos\/([^/]+)$/
+      );
+      if (singlePhotoMatch && method === 'PUT') {
+        const sid = normalizeStudentId(decodeURIComponent(singlePhotoMatch[1]));
+        if (!isValidStudentId(sid)) {
+          return sendError(res, 400, 'invalid_student_id', 'Invalid Student ID.');
+        }
+        const body = await readJsonBody(req);
+        const photoStr = body.photo_url ? String(body.photo_url) : '';
+        if (!isValidPhotoUrl(photoStr)) {
+          return sendError(res, 400, 'invalid_photo', 'Invalid photo format or size.');
+        }
+        setStudentPhoto(sid, photoStr);
+        store.save();
+        return sendJson(res, 200, {
+          student_id: sid,
+          photo_url: getStudentPhoto(sid),
+        });
       }
 
       if (pathname === '/api/v1/attendflow/lists') {
@@ -652,6 +1550,9 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
             students,
             created_at: new Date().toISOString(),
           };
+          for (const st of students) {
+            ensureStudentAccount(st.student_id, st.student_name);
+          }
           store.state.lists.unshift(newList);
           store.save();
           return sendJson(res, 201, formatListSummary(newList, true));
@@ -701,6 +1602,9 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
 
           list.name = name;
           list.students = students;
+          for (const st of students) {
+            ensureStudentAccount(st.student_id, st.student_name);
+          }
           store.state.attendanceSessions.forEach((s) => {
             if (s.teacher_id === user.id && s.roster_list_id === list.id) {
               s.roster_list_name = list.name;
@@ -783,6 +1687,7 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
             status: 'active',
             created_at: new Date(Date.now() + idx).toISOString(),
             late_after_minutes: lateMins,
+            prevent_buddy_checkin: item.prevent_buddy_checkin !== false,
             requires_roster: Boolean(rosterList),
             roster_count: rosterList ? rosterList.students.length : 0,
             roster_list_id: rosterList ? rosterList.id : null,
@@ -805,7 +1710,13 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
           store.state.attendanceSessions.unshift(s);
         }
         store.save();
-        return sendJson(res, 201, created.map(formatSessionResponse));
+        const formattedBatch = created.map(formatSessionResponse);
+        broadcastToAllStudents('student.sessions.changed', {
+          action: 'batch_created',
+          count: formattedBatch.length,
+          titles: formattedBatch.map((s) => s.title),
+        });
+        return sendJson(res, 201, formattedBatch);
       }
 
       if (pathname === '/api/v1/attendflow/sessions') {
@@ -860,6 +1771,7 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
             status: 'active',
             created_at: new Date().toISOString(),
             late_after_minutes: lateMins,
+            prevent_buddy_checkin: body.prevent_buddy_checkin !== false,
             requires_roster: Boolean(rosterList),
             roster_count: rosterList ? rosterList.students.length : 0,
             roster_list_id: rosterList ? rosterList.id : null,
@@ -877,8 +1789,29 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
 
           store.state.attendanceSessions.unshift(session);
           store.save();
-          return sendJson(res, 201, formatSessionResponse(session));
+          const formattedSession = formatSessionResponse(session);
+          broadcastToAllStudents('student.sessions.changed', {
+            action: 'created',
+            session: formattedSession,
+          });
+          return sendJson(res, 201, formattedSession);
         }
+      }
+
+      const sessionDeviceLocksMatch = pathname.match(
+        /^\/api\/v1\/attendflow\/sessions\/([^/]+)\/device-locks$/
+      );
+      if (sessionDeviceLocksMatch && method === 'DELETE') {
+        const sessionId = decodeURIComponent(sessionDeviceLocksMatch[1]);
+        const session = store.state.attendanceSessions.find(
+          (s) => s.id === sessionId && s.teacher_id === user.id
+        );
+        if (!session) return sendError(res, 404, 'not_found', 'Session not found.');
+        if (store.state.deviceLocks?.[sessionId]) {
+          delete store.state.deviceLocks[sessionId];
+          store.save();
+        }
+        return sendJson(res, 200, formatSessionResponse(session));
       }
 
       const sessionStatusMatch = pathname.match(
@@ -893,7 +1826,12 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         const body = await readJsonBody(req);
         session.status = body.status === 'closed' ? 'closed' : 'active';
         store.save();
-        return sendJson(res, 200, formatSessionResponse(session));
+        const formattedStatusSess = formatSessionResponse(session);
+        broadcastToAllStudents('student.sessions.changed', {
+          action: 'status_changed',
+          session: formattedStatusSess,
+        });
+        return sendJson(res, 200, formattedStatusSess);
       }
 
       const sessionMarkAllMatch = pathname.match(
@@ -951,11 +1889,17 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
           store.state.attendanceRecords.unshift(rec);
           added.push(rec);
         }
-        if (added.length > 0) store.save();
+        if (added.length > 0) {
+          store.save();
+          for (const rec of added) {
+            broadcastToStudent(rec.student_id, 'student.attendance.updated', withAttendancePhoto(rec));
+          }
+        }
 
         const allSessionRecords = store.state.attendanceRecords
           .filter((r) => r.session_id === session.id)
-          .sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at));
+          .sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at))
+          .map(withAttendancePhoto);
         return sendJson(res, 200, allSessionRecords);
       }
 
@@ -992,7 +1936,9 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
           existing.status_type = requestedStatus;
           existing.manual = true;
           store.save();
-          return sendJson(res, 200, existing);
+          const enrichedExisting = withAttendancePhoto(existing);
+          broadcastToStudent(studentId, 'student.attendance.updated', enrichedExisting);
+          return sendJson(res, 200, enrichedExisting);
         }
 
         let studentName = cleanText(body.student_name);
@@ -1023,8 +1969,10 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         };
         store.state.attendanceRecords.unshift(record);
         store.save();
-        broadcastToUser(session.teacher_id, 'attendflow.attendance.created', record);
-        return sendJson(res, 201, record);
+        const enrichedManual = withAttendancePhoto(record);
+        broadcastToUser(session.teacher_id, 'attendflow.attendance.created', enrichedManual);
+        broadcastToStudent(studentId, 'student.attendance.updated', enrichedManual);
+        return sendJson(res, 201, enrichedManual);
       }
 
       const sessionDeleteAttMatch = pathname.match(
@@ -1041,7 +1989,12 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         store.state.attendanceRecords = store.state.attendanceRecords.filter(
           (r) => !(r.session_id === sessionId && normalizeStudentId(r.student_id) === targetStudentId)
         );
+        removeDeviceLocksForStudent(sessionId, targetStudentId);
         store.save();
+        broadcastToStudent(targetStudentId, 'student.attendance.removed', {
+          session_id: sessionId,
+          student_id: targetStudentId,
+        });
         res.statusCode = 204;
         return res.end();
       }
@@ -1057,7 +2010,8 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         if (!session) return sendError(res, 404, 'not_found', 'Session not found.');
         const records = store.state.attendanceRecords
           .filter((r) => r.session_id === sessionId)
-          .sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at));
+          .sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at))
+          .map(withAttendancePhoto);
         return sendJson(res, 200, records);
       }
 
@@ -1088,7 +2042,12 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
             }
           });
           store.save();
-          return sendJson(res, 200, formatSessionResponse(session));
+          const formattedPatched = formatSessionResponse(session);
+          broadcastToAllStudents('student.sessions.changed', {
+            action: 'updated',
+            session: formattedPatched,
+          });
+          return sendJson(res, 200, formattedPatched);
         }
         if (method === 'PUT') {
           const body = await readJsonBody(req);
@@ -1130,6 +2089,9 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
             Number(body.late_after_minutes) > 0
               ? Math.min(180, Math.round(Number(body.late_after_minutes)))
               : null;
+          if (body.prevent_buddy_checkin !== undefined) {
+            session.prevent_buddy_checkin = body.prevent_buddy_checkin !== false;
+          }
           session.requires_roster = Boolean(rosterList);
           session.roster_count = rosterList ? rosterList.students.length : 0;
           session.roster_list_id = rosterList ? rosterList.id : null;
@@ -1153,41 +2115,149 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
           });
 
           store.save();
-          return sendJson(res, 200, formatSessionResponse(session));
+          const formattedUpdated = formatSessionResponse(session);
+          broadcastToAllStudents('student.sessions.changed', {
+            action: 'updated',
+            session: formattedUpdated,
+          });
+          return sendJson(res, 200, formattedUpdated);
         }
         if (method === 'DELETE') {
           store.state.attendanceSessions.splice(sessionIndex, 1);
           store.state.attendanceRecords = store.state.attendanceRecords.filter(
             (r) => r.session_id !== sessionId
           );
+          store.state.leaveRequests = (store.state.leaveRequests || []).filter(
+            (lr) => lr.session_id !== sessionId
+          );
+          if (store.state.deviceLocks?.[sessionId]) {
+            delete store.state.deviceLocks[sessionId];
+          }
           store.save();
+          broadcastToAllStudents('student.sessions.changed', {
+            action: 'deleted',
+            session_id: sessionId,
+          });
           res.statusCode = 204;
           return res.end();
         }
       }
 
+      if (pathname === '/api/v1/attendflow/leave-requests' && method === 'GET') {
+        const items = (store.state.leaveRequests || [])
+          .filter((lr) => lr.teacher_id === user.id)
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+          .map(formatLeaveRequestResponse);
+        return sendJson(res, 200, items);
+      }
+
+      const leaveReviewMatch = pathname.match(/^\/api\/v1\/attendflow\/leave-requests\/([^/]+)$/);
+      if (leaveReviewMatch && method === 'PATCH') {
+        const leaveId = decodeURIComponent(leaveReviewMatch[1]);
+        const leaveReq = (store.state.leaveRequests || []).find(
+          (lr) => lr.id === leaveId && lr.teacher_id === user.id
+        );
+        if (!leaveReq) return sendError(res, 404, 'not_found', 'Leave request not found.');
+
+        const body = await readJsonBody(req);
+        if (body.status !== 'approved' && body.status !== 'rejected') {
+          return sendError(res, 400, 'invalid_status', 'Status must be "approved" or "rejected".');
+        }
+
+        leaveReq.status = body.status;
+        leaveReq.reviewer_note = cleanText(body.reviewer_note || '');
+        leaveReq.reviewed_at = new Date().toISOString();
+
+        let attendanceRecord = null;
+        if (body.status === 'approved') {
+          const session = store.state.attendanceSessions.find(
+            (s) => s.id === leaveReq.session_id && s.teacher_id === user.id
+          );
+          if (session) {
+            const sid = normalizeStudentId(leaveReq.student_id);
+            const existingRec = store.state.attendanceRecords.find(
+              (r) => r.session_id === session.id && normalizeStudentId(r.student_id) === sid
+            );
+            if (existingRec) {
+              existingRec.status_type = 'excused';
+              existingRec.manual = true;
+              attendanceRecord = withAttendancePhoto(existingRec);
+            } else {
+              const newRec = {
+                id: crypto.randomUUID(),
+                teacher_id: session.teacher_id,
+                session_id: session.id,
+                session_title: session.title,
+                class_name: session.class_name,
+                student_id: sid,
+                student_name: leaveReq.student_name,
+                submitted_at: new Date().toISOString(),
+                status_type: 'excused',
+                manual: true,
+                location: null,
+                accuracy_meters: null,
+                distance_meters: null,
+                allowed_radius_meters: null,
+              };
+              store.state.attendanceRecords.unshift(newRec);
+              attendanceRecord = withAttendancePhoto(newRec);
+            }
+            broadcastToUser(session.teacher_id, 'attendflow.attendance.created', attendanceRecord);
+            broadcastToStudent(sid, 'student.attendance.updated', attendanceRecord);
+          }
+        }
+
+        store.save();
+        const formattedLeave = formatLeaveRequestResponse(leaveReq);
+        broadcastToStudent(leaveReq.student_id, 'student.leave_request.updated', formattedLeave);
+        return sendJson(res, 200, {
+          leave_request: formattedLeave,
+          attendance_record: attendanceRecord,
+        });
+      }
+
+      if (pathname === '/api/v1/attendflow/storage-status' && method === 'GET') {
+        return sendJson(res, 200, store.getStorageStatus());
+      }
+
+      if (pathname === '/api/v1/attendflow/cloud-sync' && method === 'POST') {
+        const result = await store.syncCloudNow();
+        return sendJson(res, 200, {
+          ...result,
+          status: store.getStorageStatus(),
+        });
+      }
+
       if (pathname === '/api/v1/attendflow/attendance' && method === 'GET') {
         const records = store.state.attendanceRecords
           .filter((r) => r.teacher_id === user.id)
-          .sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at));
+          .sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at))
+          .map(withAttendancePhoto);
         return sendJson(res, 200, records);
       }
 
       if (pathname === '/api/v1/attendflow/backup' && method === 'GET') {
         const profile = store.state.profiles[user.id] || {
           display_name: user.full_name,
-          total_expected_students: 40,
+          total_expected_students: 32,
+          photo_url: '',
         };
         const lists = store.state.lists.filter((l) => l.teacher_id === user.id && !l.deleted_at);
         const sessions = store.state.attendanceSessions.filter((s) => s.teacher_id === user.id);
         const attendance = store.state.attendanceRecords.filter((r) => r.teacher_id === user.id);
+        const leaveRequests = (store.state.leaveRequests || []).filter(
+          (lr) => lr.teacher_id === user.id
+        );
         return sendJson(res, 200, {
           version: 1,
           exported_at: new Date().toISOString(),
           profile,
+          student_photos: store.state.studentPhotos || {},
+          student_accounts: store.state.studentAccounts || {},
           lists,
           sessions,
           attendance,
+          leave_requests: leaveRequests,
         });
       }
 
@@ -1202,9 +2272,36 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
             display_name: cleanText(body.profile.display_name) || user.full_name,
             total_expected_students: Math.min(
               2000,
-              Math.max(1, Number(body.profile.total_expected_students) || 40)
+              Math.max(1, Number(body.profile.total_expected_students) || 32)
             ),
+            photo_url: isValidPhotoUrl(body.profile.photo_url)
+              ? body.profile.photo_url || ''
+              : '',
           };
+        }
+
+        if (body.student_photos && typeof body.student_photos === 'object') {
+          for (const [sid, pUrl] of Object.entries(body.student_photos)) {
+            const norm = normalizeStudentId(sid);
+            if (isValidStudentId(norm) && isValidPhotoUrl(pUrl) && pUrl) {
+              setStudentPhoto(norm, String(pUrl));
+            }
+          }
+        }
+
+        if (body.student_accounts && typeof body.student_accounts === 'object') {
+          if (!store.state.studentAccounts) store.state.studentAccounts = {};
+          for (const [sid, acc] of Object.entries(body.student_accounts)) {
+            const norm = normalizeStudentId(sid);
+            if (!isValidStudentId(norm) || !acc || typeof acc !== 'object') continue;
+            store.state.studentAccounts[norm] = {
+              student_id: norm,
+              student_name: cleanText(acc.student_name) || norm,
+              email: String(acc.email || '').trim().toLowerCase(),
+              custom_password_hash: acc.custom_password_hash || null,
+              created_at: acc.created_at || new Date().toISOString(),
+            };
+          }
         }
 
         const existingListIds = new Set(store.state.lists.map((l) => l.id));
@@ -1264,6 +2361,22 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
           restoredRecords += 1;
         }
 
+        if (!store.state.leaveRequests) store.state.leaveRequests = [];
+        const existingLeaveIds = new Set(store.state.leaveRequests.map((lr) => lr.id));
+        for (const lr of Array.isArray(body.leave_requests) ? body.leave_requests : []) {
+          if (!lr?.id || !lr?.session_id || !lr?.student_id) continue;
+          const entry = { ...lr, teacher_id: user.id };
+          if (existingLeaveIds.has(lr.id)) {
+            const idx = store.state.leaveRequests.findIndex(
+              (x) => x.id === lr.id && x.teacher_id === user.id
+            );
+            if (idx >= 0) store.state.leaveRequests[idx] = entry;
+          } else {
+            store.state.leaveRequests.push(entry);
+            existingLeaveIds.add(lr.id);
+          }
+        }
+
         store.save();
         return sendJson(res, 200, {
           lists_count: restoredLists,
@@ -1302,19 +2415,44 @@ export function createLocalApiHandler({ dbFilePath } = {}) {
         ].join('\r\n')
       );
 
-      const user = getAuthenticatedUser(req);
-      if (!user) {
-        socket.end(encodeWsCloseFrame(4401));
-        return;
+      const requestedRole = parsedUrl.searchParams.get('role');
+      let targetSet = null;
+
+      if (requestedRole === 'student') {
+        const studentAcc = getAuthenticatedStudent(req);
+        if (!studentAcc) {
+          socket.end(encodeWsCloseFrame(4401));
+          return;
+        }
+        const sid = normalizeStudentId(studentAcc.student_id);
+        if (!wsClientsByStudent.has(sid)) {
+          wsClientsByStudent.set(sid, new Set());
+        }
+        targetSet = wsClientsByStudent.get(sid);
+      } else {
+        const user = getAuthenticatedUser(req);
+        if (user) {
+          if (!wsClientsByUser.has(user.id)) {
+            wsClientsByUser.set(user.id, new Set());
+          }
+          targetSet = wsClientsByUser.get(user.id);
+        } else {
+          const studentAcc = getAuthenticatedStudent(req);
+          if (!studentAcc) {
+            socket.end(encodeWsCloseFrame(4401));
+            return;
+          }
+          const sid = normalizeStudentId(studentAcc.student_id);
+          if (!wsClientsByStudent.has(sid)) {
+            wsClientsByStudent.set(sid, new Set());
+          }
+          targetSet = wsClientsByStudent.get(sid);
+        }
       }
 
-      if (!wsClientsByUser.has(user.id)) {
-        wsClientsByUser.set(user.id, new Set());
-      }
-      const userSet = wsClientsByUser.get(user.id);
-      userSet.add(socket);
+      targetSet.add(socket);
 
-      const cleanup = () => userSet.delete(socket);
+      const cleanup = () => targetSet.delete(socket);
       socket.on('close', cleanup);
       socket.on('error', cleanup);
       socket.on('data', (buf) => {
@@ -1350,11 +2488,13 @@ export function attendFlowLocalApiPlugin(options = {}) {
     name: 'attendflow-local-api',
     configureServer(server) {
       const api = createLocalApiHandler({ dbFilePath });
+      api.store.initCloud().catch(() => {});
       server.middlewares.use(api.handleHttpRequest);
       api.attachWebSocketUpgrade(server.httpServer);
     },
     configurePreviewServer(server) {
       const api = createLocalApiHandler({ dbFilePath });
+      api.store.initCloud().catch(() => {});
       server.middlewares.use(api.handleHttpRequest);
       api.attachWebSocketUpgrade(server.httpServer);
     },

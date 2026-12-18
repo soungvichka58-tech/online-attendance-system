@@ -157,7 +157,7 @@ const ExportReports = () => {
         </label>
       </div>
 
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
         <div className="p-5 border-b border-slate-100 flex items-center justify-between">
           <h2 className="font-bold text-slate-900">Export by Session</h2>
           <span className="text-xs font-medium text-slate-500">
@@ -217,7 +217,7 @@ const ExportReports = () => {
                     {expected > 0 && (
                       <div className="h-1.5 max-w-xs rounded-full bg-slate-100 overflow-hidden">
                         <div
-                          className="h-full rounded-full bg-indigo-500"
+                          className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-blue-600"
                           style={{ width: `${pct}%` }}
                         />
                       </div>

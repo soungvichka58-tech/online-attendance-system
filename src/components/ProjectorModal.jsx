@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Clock, Copy, Maximize2, QrCode, Users, X } from 'lucide-react';
 import { generateQrMatrix } from '../utils/qrCode';
 import { toValidDate } from '../utils/dateUtils';
+import Avatar from './Avatar';
 import toast from 'react-hot-toast';
 
 export const QrCodeSvg = ({ value, size = 280 }) => {
@@ -97,7 +98,13 @@ const ProjectorModal = ({ open, onClose, session, records = [], expectedTotal = 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-sm text-white flex flex-col justify-between p-4 sm:p-8 overflow-y-auto">
       <div className="max-w-6xl w-full mx-auto flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-3">
+          <img
+            src="/gic-logo.jpg"
+            alt="GICB logo"
+            className="w-9 h-9 rounded-full object-cover bg-white p-0.5 shadow-md shrink-0"
+          />
+          <span className="font-extrabold text-lg tracking-tight text-white">GICB</span>
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-xs font-bold uppercase tracking-wider">
             <QrCode className="w-3.5 h-3.5" />
             Classroom Projector Mode
@@ -172,9 +179,18 @@ const ProjectorModal = ({ open, onClose, session, records = [], expectedTotal = 
                 {recentFive.map((rec) => (
                   <span
                     key={rec.id}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-semibold"
+                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-semibold"
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    {rec.photoUrl ? (
+                      <Avatar
+                        src={rec.photoUrl}
+                        name={rec.studentName}
+                        seed={rec.studentId}
+                        size="xs"
+                      />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    )}
                     <span>{rec.studentName}</span>
                     <span className="font-mono text-emerald-300/80">({rec.studentId})</span>
                   </span>

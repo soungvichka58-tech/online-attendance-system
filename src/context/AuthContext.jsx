@@ -14,7 +14,7 @@ const toUser = (account) => ({
   displayName: account.full_name,
 });
 
-const DEFAULT_PROFILE = { displayName: '', totalExpectedStudents: 40 };
+const DEFAULT_PROFILE = { displayName: '', totalExpectedStudents: 32, photoUrl: '' };
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
@@ -97,6 +97,16 @@ export const AuthProvider = ({ children }) => {
     if (user) await loadProfile(user);
   };
 
+  const updateAdminPhoto = async (photoUrl) => {
+    const saved = await saveProfile({ photoUrl });
+    setTeacherProfile((prev) => ({
+      ...(prev || DEFAULT_PROFILE),
+      ...saved,
+      displayName: saved.displayName || prev?.displayName || user?.displayName || '',
+    }));
+    return saved;
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -107,6 +117,7 @@ export const AuthProvider = ({ children }) => {
         registerTeacher,
         logout,
         refreshProfile,
+        updateAdminPhoto,
       }}
     >
       {children}

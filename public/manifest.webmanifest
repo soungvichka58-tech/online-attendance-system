@@ -1,0 +1,58 @@
+{
+  "id": "/",
+  "name": "GICB — Smart Classroom Attendance",
+  "short_name": "GICB",
+  "description": "GICB Classmate & Admin Attendance Portal — One-tap check-in, QR codes, leave requests, and session history.",
+  "start_url": "/student",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#eef5ff",
+  "theme_color": "#0b3578",
+  "icons": [
+    {
+      "src": "/gic-logo.jpg",
+      "sizes": "500x500",
+      "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "/gic-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/pwa-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Classmate Account",
+      "short_name": "My Attendance",
+      "url": "/student",
+      "icons": [{ "src": "/gic-logo.jpg", "sizes": "500x500", "type": "image/jpeg" }]
+    },
+    {
+      "name": "Enter 6-Digit Join Code",
+      "short_name": "Join Code",
+      "url": "/attend",
+      "icons": [{ "src": "/gic-logo.jpg", "sizes": "500x500", "type": "image/jpeg" }]
+    },
+    {
+      "name": "Admin Dashboard",
+      "short_name": "Admin",
+      "url": "/dashboard",
+      "icons": [{ "src": "/gic-logo.jpg", "sizes": "500x500", "type": "image/jpeg" }]
+    }
+  ]
+}

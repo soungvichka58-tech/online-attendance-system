@@ -1,5 +1,6 @@
 import { api } from './client.js';
 import { buildSessionRestrictions } from '../utils/sessionRestrictions.js';
+import { getOrCreateDeviceToken } from '../utils/deviceToken.js';
 
 const BASE = '/api/v1/attendflow';
 const toDate = (value) => (value ? new Date(value) : null);
@@ -11,6 +12,7 @@ export const mapStudent = (s) => ({
   studentName: s.student_name,
   ...(s.name_kh ? { nameKh: s.name_kh } : {}),
   ...(s.group ? { group: s.group } : {}),
+  ...(s.photo_url ? { photoUrl: s.photo_url } : {}),
 });
 
 const mapList = (list) => ({
@@ -34,6 +36,8 @@ export const mapSession = (s) => ({
   status: s.status,
   createdAt: toDate(s.created_at),
   lateAfterMinutes: s.late_after_minutes ?? null,
+  preventBuddyCheckin: s.prevent_buddy_checkin !== false,
+  deviceLockCount: s.device_lock_count ?? 0,
   requiresRoster: Boolean(s.requires_roster),
   rosterCount: s.roster_count ?? 0,
   rosterListId: s.roster_list_id ?? null,
@@ -55,6 +59,7 @@ export const mapAttendance = (r) => ({
   submittedAt: toDate(r.submitted_at),
   statusType: r.status_type || 'present',
   manual: Boolean(r.manual || r.is_manual || r.source === 'manual'),
+  photoUrl: r.photo_url || '',
   location: r.location ?? null,
   locationAccuracy: r.accuracy_meters ?? null,
   distanceMeters: r.distance_meters ?? null,
@@ -65,16 +70,63 @@ export const mapAttendance = (r) => ({
 
 export const fetchProfile = async () => {
   const p = await api(`${BASE}/profile`);
-  return { displayName: p.display_name, totalExpectedStudents: p.total_expected_students };
+  return {
+    displayName: p.display_name,
+    totalExpectedStudents: p.total_expected_students,
+    photoUrl: p.photo_url || '',
+  };
 };
 
-export const saveProfile = async ({ displayName, totalExpectedStudents }) => {
+export const saveProfile = async ({ displayName, totalExpectedStudents, photoUrl }) => {
+  const body = {};
+  if (displayName !== undefined) body.display_name = displayName || '';
+  if (totalExpectedStudents !== undefined) {
+    body.total_expected_students = Number(totalExpectedStudents) || 32;
+  }
+  if (photoUrl !== undefined) body.photo_url = photoUrl || '';
+
   const p = await api(`${BASE}/profile`, {
     method: 'PUT',
-    body: { display_name: displayName || '', total_expected_students: Number(totalExpectedStudents) || 40 },
+    body,
   });
-  return { displayName: p.display_name, totalExpectedStudents: p.total_expected_students };
+  return {
+    displayName: p.display_name,
+    totalExpectedStudents: p.total_expected_students,
+    photoUrl: p.photo_url || '',
+  };
 };
+
+// Classmate profile photos
+
+export const fetchStudentPhotos = async () => {
+  const res = await api(`${BASE}/student-photos`);
+  return res?.photos || {};
+};
+
+export const fetchStudentDirectoryMeta = async () => {
+  const res = await api(`${BASE}/student-photos`);
+  return {
+    photos: res?.photos || {},
+    accounts: res?.accounts || {},
+  };
+};
+
+export const resetStudentAccountPassword = async (studentId) =>
+  api(`${BASE}/student-accounts/${encodeURIComponent(studentId)}/reset-password`, {
+    method: 'POST',
+  });
+
+export const saveStudentPhoto = async (studentId, photoUrl) =>
+  api(`${BASE}/student-photos/${encodeURIComponent(studentId)}`, {
+    method: 'PUT',
+    body: { photo_url: photoUrl || '' },
+  });
+
+export const saveStudentPhotosBulk = async (photos) =>
+  api(`${BASE}/student-photos/bulk`, {
+    method: 'POST',
+    body: { photos },
+  });
 
 // Saved student lists
 
@@ -205,18 +257,45 @@ export const lookupStudent = async (sessionId, studentId) => {
   }
 };
 
-export const checkIn = async (sessionId, { studentId, studentName, location }) => mapAttendance(await api(
-  `${BASE}/public/sessions/${encodeURIComponent(sessionId)}/check-in`,
-  {
-    method: 'POST',
-    noRefresh: true,
-    body: {
-      student_id: studentId,
-      student_name: studentName || '',
-      ...(location ? { location } : {}),
-    },
-  },
-));
+export const fetchPublicStudentPhoto = async (sessionId, studentId) => {
+  const res = await api(
+    `${BASE}/public/sessions/${encodeURIComponent(sessionId)}/students/${encodeURIComponent(studentId)}/photo`,
+    { noRefresh: true }
+  );
+  return res?.photo_url || '';
+};
+
+export const uploadPublicStudentPhoto = async (sessionId, studentId, photoUrl) => {
+  const res = await api(
+    `${BASE}/public/sessions/${encodeURIComponent(sessionId)}/students/${encodeURIComponent(studentId)}/photo`,
+    {
+      method: 'PUT',
+      noRefresh: true,
+      body: { photo_url: photoUrl || '' },
+    }
+  );
+  return res?.photo_url || '';
+};
+
+export const checkIn = async (
+  sessionId,
+  { studentId, studentName, location, photoUrl }
+) => {
+  const deviceToken = getOrCreateDeviceToken();
+  return mapAttendance(
+    await api(`${BASE}/public/sessions/${encodeURIComponent(sessionId)}/check-in`, {
+      method: 'POST',
+      noRefresh: true,
+      body: {
+        student_id: studentId,
+        student_name: studentName || '',
+        ...(location ? { location } : {}),
+        ...(photoUrl !== undefined ? { photo_url: photoUrl } : {}),
+        ...(deviceToken ? { device_token: deviceToken } : {}),
+      },
+    })
+  );
+};
 
 // Create (no sessionId) or update a session. Dates are Date objects; rosterList is a saved
 // list or null; locationSettings comes from the location form.
@@ -229,6 +308,7 @@ export async function saveSession({ sessionId, sessionData, rosterList, location
     closes_at: sessionData.closesAt.toISOString(),
     late_after_minutes:
       Number(sessionData.lateAfterMinutes) > 0 ? Number(sessionData.lateAfterMinutes) : null,
+    prevent_buddy_checkin: sessionData.preventBuddyCheckin !== false,
     ...buildSessionRestrictions(rosterList, locationSettings),
   };
   const path = sessionId ? `${BASE}/sessions/${encodeURIComponent(sessionId)}` : `${BASE}/sessions`;
@@ -244,6 +324,7 @@ export async function createSessionsBatch({ sessions, rosterList, locationSettin
     opens_at: s.opensAt.toISOString(),
     closes_at: s.closesAt.toISOString(),
     late_after_minutes: Number(s.lateAfterMinutes) > 0 ? Number(s.lateAfterMinutes) : null,
+    prevent_buddy_checkin: s.preventBuddyCheckin !== false,
     ...restrictions,
   }));
   const created = await api(`${BASE}/sessions/batch`, {
@@ -252,6 +333,59 @@ export async function createSessionsBatch({ sessions, rosterList, locationSettin
   });
   return created.map(mapSession);
 }
+
+export const clearSessionDeviceLocks = async (sessionId) =>
+  mapSession(
+    await api(`${BASE}/sessions/${encodeURIComponent(sessionId)}/device-locks`, {
+      method: 'DELETE',
+    })
+  );
+
+// Leave / Excuse Requests (Admin Review)
+
+export const mapAdminLeaveRequest = (lr) => ({
+  id: lr.id,
+  sessionId: lr.session_id,
+  sessionTitle: lr.session_title,
+  className: lr.class_name,
+  studentId: lr.student_id,
+  studentName: lr.student_name,
+  photoUrl: lr.photo_url || '',
+  reasonType: lr.reason_type || 'sick',
+  reasonText: lr.reason_text || '',
+  attachmentUrl: lr.attachment_url || '',
+  status: lr.status || 'pending',
+  reviewerNote: lr.reviewer_note || '',
+  createdAt: toDate(lr.created_at),
+  reviewedAt: toDate(lr.reviewed_at),
+});
+
+export const fetchAdminLeaveRequests = async () =>
+  ((await api(`${BASE}/leave-requests`)) || []).map(mapAdminLeaveRequest);
+
+export const reviewAdminLeaveRequest = async (
+  leaveId,
+  { status, reviewerNote = '' }
+) => {
+  const res = await api(`${BASE}/leave-requests/${encodeURIComponent(leaveId)}`, {
+    method: 'PATCH',
+    body: {
+      status,
+      reviewer_note: reviewerNote,
+    },
+  });
+  return {
+    leaveRequest: mapAdminLeaveRequest(res.leave_request),
+    attendanceRecord: res.attendance_record ? mapAttendance(res.attendance_record) : null,
+  };
+};
+
+// Cloud Storage & Sync Status
+
+export const fetchStorageStatus = () => api(`${BASE}/storage-status`);
+
+export const triggerCloudSync = () =>
+  api(`${BASE}/cloud-sync`, { method: 'POST' });
 
 export const exportBackupData = () => api(`${BASE}/backup`);
 

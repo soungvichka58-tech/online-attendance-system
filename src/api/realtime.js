@@ -86,3 +86,4 @@ export function onRealtime(type, handler) {
 }
 
 export const ATTENDANCE_CREATED = 'attendflow.attendance.created';
+export const LEAVE_REQUEST_CREATED = 'attendflow.leave_request.created';
