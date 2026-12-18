@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { cleanText, isValidStudentId, normalizeStudentId } from '../src/utils/roster.js';
@@ -13,6 +14,40 @@ const DEVICE_COOKIE = 'attendflow_device_id';
 const CSRF_COOKIE = 'csrf_token';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const JOIN_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const detectLanIpv4Addresses = () => {
+  let nets;
+  try {
+    nets = os.networkInterfaces();
+  } catch {
+    return [];
+  }
+  const scored = [];
+  for (const [name, list] of Object.entries(nets || {})) {
+    const lower = name.toLowerCase();
+    const isVirtual =
+      lower.includes('wsl') ||
+      lower.includes('vethernet') ||
+      lower.includes('docker') ||
+      lower.includes('vmware') ||
+      lower.includes('virtualbox') ||
+      lower.includes('loopback');
+    for (const info of list || []) {
+      const fam = info.family === 'IPv4' || info.family === 4;
+      if (!fam || info.internal || !info.address) continue;
+      if (info.address.startsWith('169.254.')) continue;
+      let score = isVirtual ? 1 : 10;
+      if (lower.includes('wi-fi') || lower.includes('wifi') || lower.includes('wlan')) {
+        score += 5;
+      }
+      if (info.address.startsWith('192.168.')) score += 3;
+      else if (info.address.startsWith('10.')) score += 2;
+      scored.push({ address: info.address, interface: name, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
+};
 
 const generateUniqueJoinCode = (existingSessions) => {
   const taken = new Set(existingSessions.map((s) => s.join_code).filter(Boolean));
@@ -1102,6 +1137,14 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
       }
 
       // --- PUBLIC STUDENT CHECK-IN ROUTES ---
+      if (pathname === '/api/v1/attendflow/public/network-info' && method === 'GET') {
+        const candidates = detectLanIpv4Addresses();
+        return sendJson(res, 200, {
+          primary_lan_ip: candidates[0]?.address || null,
+          interfaces: candidates,
+        });
+      }
+
       const pubSessionMatch = pathname.match(/^\/api\/v1\/attendflow\/public\/sessions\/([^/]+)$/);
       if (pubSessionMatch && method === 'GET') {
         const sessionKey = decodeURIComponent(pubSessionMatch[1]);

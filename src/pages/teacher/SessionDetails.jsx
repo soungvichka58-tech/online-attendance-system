@@ -47,6 +47,7 @@ import {
   getSessionTimeHint,
   toDateTimeLocalString,
 } from '../../utils/dateUtils';
+import { useShareableOrigin } from '../../utils/mobileUrl';
 import { exportAttendanceToCSV, exportAttendanceToExcel } from '../../utils/exportExcel';
 import toast from 'react-hot-toast';
 
@@ -54,6 +55,7 @@ const SessionDetails = () => {
   const { sessionId } = useParams();
   const { user } = useAuth();
   const navigate = useNavigate();
+  const { origin: shareOrigin } = useShareableOrigin();
 
   const [session, setSession] = useState(null);
   const [records, setRecords] = useState([]);
@@ -320,7 +322,7 @@ const SessionDetails = () => {
     }
   };
 
-  const shareableLink = `${window.location.origin}/attend/${session?.joinCode || sessionId}`;
+  const shareableLink = `${shareOrigin}/attend/${session?.joinCode || sessionId}`;
 
   if (loading) {
     return (

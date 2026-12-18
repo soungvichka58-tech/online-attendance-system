@@ -17,8 +17,8 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { fetchAdminLeaveRequests } from '../api/attendflow';
 import { LEAVE_REQUEST_CREATED, onRealtime } from '../api/realtime';
-import { usePwaInstall } from '../utils/pwaInstall';
 import Avatar from './Avatar';
+import MobileAppModal from './MobileAppModal';
 import toast from 'react-hot-toast';
 
 const navItems = [
@@ -45,8 +45,8 @@ const Navbar = () => {
   const { user, teacherProfile, logout, updateAdminPhoto } = useAuth();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [mobileAppOpen, setMobileAppOpen] = useState(false);
   const [pendingLeaveCount, setPendingLeaveCount] = useState(0);
-  const { canInstall, installApp } = usePwaInstall();
 
   const refreshLeaveBadge = useCallback(() => {
     if (!user) return;
@@ -146,19 +146,14 @@ const Navbar = () => {
           <p className="text-xs text-slate-400 truncate">{user?.email}</p>
         </div>
       </div>
-      {canInstall && (
-        <button
-          type="button"
-          onClick={async () => {
-            const ok = await installApp();
-            if (ok) toast.success('GICB App installed!');
-          }}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-200 hover:text-white bg-emerald-500/15 hover:bg-emerald-600/80 border border-emerald-400/25 rounded-xl transition"
-        >
-          <Smartphone className="w-3.5 h-3.5" />
-          <span>Install GICB App</span>
-        </button>
-      )}
+      <button
+        type="button"
+        onClick={() => setMobileAppOpen(true)}
+        className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-200 hover:text-white bg-emerald-500/15 hover:bg-emerald-600/80 border border-emerald-400/25 rounded-xl transition"
+      >
+        <Smartphone className="w-3.5 h-3.5" />
+        <span>Phone &amp; Mobile App</span>
+      </button>
       <button
         onClick={handleLogout}
         className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-rose-300 hover:text-white bg-rose-500/10 hover:bg-rose-600/80 border border-rose-400/20 rounded-xl transition"
@@ -188,14 +183,26 @@ const Navbar = () => {
             </span>
           </div>
         </div>
-        <button
-          onClick={() => setMobileOpen(!mobileOpen)}
-          className="p-2 rounded-xl text-slate-200 hover:bg-white/10 transition"
-          aria-label="Toggle navigation menu"
-        >
-          {mobileOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setMobileAppOpen(true)}
+            className="p-2 rounded-xl text-emerald-300 hover:bg-white/10 transition"
+            title="Get GICB Mobile App"
+          >
+            <Smartphone className="w-5 h-5" />
+          </button>
+          <button
+            onClick={() => setMobileOpen(!mobileOpen)}
+            className="p-2 rounded-xl text-slate-200 hover:bg-white/10 transition"
+            aria-label="Toggle navigation menu"
+          >
+            {mobileOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
+          </button>
+        </div>
       </div>
+
+      <MobileAppModal open={mobileAppOpen} onClose={() => setMobileAppOpen(false)} />
 
       {/* Mobile Drawer */}
       {mobileOpen && (

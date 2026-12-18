@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Clock, Copy, Maximize2, QrCode, Users, X } from 'lucide-react';
 import { generateQrMatrix } from '../utils/qrCode';
 import { toValidDate } from '../utils/dateUtils';
+import { useShareableOrigin } from '../utils/mobileUrl';
 import Avatar from './Avatar';
 import toast from 'react-hot-toast';
 
@@ -68,6 +69,7 @@ const formatCountdown = (closesAt) => {
 
 const ProjectorModal = ({ open, onClose, session, records = [], expectedTotal = 32 }) => {
   const [countdown, setCountdown] = useState(() => formatCountdown(session?.closesAt));
+  const { origin: shareOrigin } = useShareableOrigin();
 
   useEffect(() => {
     if (!open) return undefined;
@@ -89,8 +91,8 @@ const ProjectorModal = ({ open, onClose, session, records = [], expectedTotal = 
 
   const code = session.joinCode || '';
   const targetSlug = code || session.id;
-  const checkInUrl = `${window.location.origin}/attend/${targetSlug}`;
-  const portalUrl = `${window.location.origin}/attend`;
+  const checkInUrl = `${shareOrigin}/attend/${targetSlug}`;
+  const portalUrl = `${shareOrigin}/attend`;
   const presentCount = records.length;
   const pct = expectedTotal > 0 ? Math.min(100, Math.round((presentCount / expectedTotal) * 100)) : 0;
   const recentFive = records.slice(0, 5);

@@ -42,6 +42,7 @@ import {
 import { ATTENDANCE_CREATED, LEAVE_REQUEST_CREATED, onRealtime } from '../../api/realtime';
 import { buildPeriodAttendanceMatrix, exportAttendanceToCSV } from '../../utils/exportExcel';
 import { emptyLocationSettings } from '../../utils/sessionRestrictions';
+import { useShareableOrigin } from '../../utils/mobileUrl';
 import { DEFAULT_CLASS_STUDENTS } from '../../data/defaultClassRoster';
 
 const AVATAR_TONES = [
@@ -116,6 +117,7 @@ const AttendanceRing = ({ percentage }) => {
 const Dashboard = () => {
   const { user, teacherProfile, updateAdminPhoto } = useAuth();
   const navigate = useNavigate();
+  const { origin: shareOrigin } = useShareableOrigin();
   const [sessions, setSessions] = useState([]);
   const [attendance, setAttendance] = useState([]);
   const [leaveRequests, setLeaveRequests] = useState([]);
@@ -279,9 +281,9 @@ const Dashboard = () => {
 
   const copyShareLink = (sess) => {
     const slug = sess?.joinCode || sess?.id || sess;
-    const url = `${window.location.origin}/attend/${slug}`;
+    const url = `${shareOrigin}/attend/${slug}`;
     navigator.clipboard.writeText(url);
-    toast.success('Attendance link copied to clipboard!');
+    toast.success('Phone-ready attendance link copied!');
   };
 
   const atRiskStudents = useMemo(() => {

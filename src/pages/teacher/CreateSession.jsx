@@ -21,6 +21,7 @@ import {
 } from '../../utils/sessionRestrictions';
 import { useAuth } from '../../context/AuthContext';
 import { formatDateTime, toDateTimeLocalString } from '../../utils/dateUtils';
+import { useShareableOrigin } from '../../utils/mobileUrl';
 import toast from 'react-hot-toast';
 
 const DURATION_PRESETS = [
@@ -64,6 +65,7 @@ const computeOccurrenceStart = (baseDate, index, repeatPattern) => {
 const CreateSession = () => {
   const { user, teacherProfile } = useAuth();
   const navigate = useNavigate();
+  const { origin: shareOrigin } = useShareableOrigin();
 
   const now = new Date();
   const oneHourLater = new Date(now.getTime() + 60 * 60 * 1000);
@@ -213,8 +215,8 @@ const CreateSession = () => {
 
   const copyLinkFor = (sess) => {
     const slug = sess?.joinCode || sess?.id || sess;
-    navigator.clipboard.writeText(`${window.location.origin}/attend/${slug}`);
-    toast.success('Check-in link copied!');
+    navigator.clipboard.writeText(`${shareOrigin}/attend/${slug}`);
+    toast.success('Phone-ready check-in link copied!');
   };
 
   const resetForAnother = () => {
@@ -230,7 +232,7 @@ const CreateSession = () => {
   if (createdSessions && createdSessions.length > 0) {
     const isSingle = createdSessions.length === 1;
     const first = createdSessions[0];
-    const firstLink = `${window.location.origin}/attend/${first.joinCode || first.id}`;
+    const firstLink = `${shareOrigin}/attend/${first.joinCode || first.id}`;
 
     return (
       <div className="max-w-2xl mx-auto bg-white rounded-3xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-6">

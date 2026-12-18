@@ -3,8 +3,8 @@ import react from '@vitejs/plugin-react';
 import { attendFlowLocalApiPlugin } from './server/localApiPlugin.js';
 
 // By default, Vite runs the built-in local AttendFlow API & WebSocket server
-// (persisted in .data/attendflow.json) so `npm run dev` works out of the box
-// with zero external backend required.
+// (persisted in .data/attendflow.json) and binds `host: true` (0.0.0.0) so both
+// your laptop AND classmates' mobile phones on the same Wi-Fi/Hotspot can connect.
 // Set DEV_API_PROXY (e.g. http://localhost:8080) to proxy to an external platform backend instead.
 const externalApiTarget = process.env.DEV_API_PROXY || '';
 const externalWsTarget =
@@ -16,9 +16,10 @@ export default defineConfig({
     react(),
     ...(!externalApiTarget ? [attendFlowLocalApiPlugin()] : []),
   ],
-  ...(externalApiTarget
-    ? {
-        server: {
+  server: {
+    host: true,
+    ...(externalApiTarget
+      ? {
           proxy: {
             '/api': {
               target: externalApiTarget,
@@ -31,7 +32,10 @@ export default defineConfig({
               changeOrigin: true,
             },
           },
-        },
-      }
-    : {}),
+        }
+      : {}),
+  },
+  preview: {
+    host: true,
+  },
 });

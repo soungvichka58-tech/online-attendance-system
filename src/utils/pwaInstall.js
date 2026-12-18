@@ -21,6 +21,24 @@ if (typeof window !== 'undefined') {
   });
 }
 
+export function detectDevicePlatform() {
+  if (typeof navigator === 'undefined') {
+    return { isIos: false, isAndroid: false, isMobile: false, isStandalone: false };
+  }
+  const ua = navigator.userAgent || '';
+  const isIos =
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isAndroid = /Android/i.test(ua);
+  const isMobile = isIos || isAndroid || /Mobile/i.test(ua);
+  const isStandalone =
+    (typeof window !== 'undefined' &&
+      window.matchMedia?.('(display-mode: standalone)')?.matches) ||
+    Boolean(navigator.standalone);
+
+  return { isIos, isAndroid, isMobile, isStandalone };
+}
+
 export function registerServiceWorker() {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
   if (import.meta.env?.DEV) return;
@@ -45,15 +63,18 @@ export async function promptInstallApp() {
 
 export function usePwaInstall() {
   const [canInstall, setCanInstall] = useState(Boolean(deferredInstallPrompt));
+  const [platform, setPlatform] = useState(() => detectDevicePlatform());
 
   useEffect(() => {
     listeners.add(setCanInstall);
     setCanInstall(Boolean(deferredInstallPrompt));
+    setPlatform(detectDevicePlatform());
     return () => listeners.delete(setCanInstall);
   }, []);
 
   return {
     canInstall,
     installApp: promptInstallApp,
+    ...platform,
   };
 }

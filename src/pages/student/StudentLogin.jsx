@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
-import { ArrowRight, Info, KeyRound, Lock, User } from 'lucide-react';
+import { ArrowRight, Info, KeyRound, Lock, Smartphone, User } from 'lucide-react';
 import { useStudentAuth } from '../../context/StudentAuthContext';
+import MobileAppModal from '../../components/MobileAppModal';
 import toast from 'react-hot-toast';
 
 const StudentLogin = () => {
@@ -11,6 +12,7 @@ const StudentLogin = () => {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [mobileAppOpen, setMobileAppOpen] = useState(false);
 
   if (!loading && student) {
     return <Navigate to="/student" replace />;
@@ -116,18 +118,30 @@ const StudentLogin = () => {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 px-2 text-xs text-slate-500">
-          <Link
-            to="/attend"
-            className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-[#0b63f6]"
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-            <span>Quick 6-Digit Code</span>
-          </Link>
+          <div className="flex items-center gap-3">
+            <Link
+              to="/attend"
+              className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-[#0b63f6]"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Quick 6-Digit Code</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => setMobileAppOpen(true)}
+              className="inline-flex items-center gap-1 font-bold text-[#0ca678] hover:underline"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>Phone App</span>
+            </button>
+          </div>
           <Link to="/login" className="font-bold text-[#0b63f6] hover:underline">
             Admin / Teacher Portal →
           </Link>
         </div>
       </div>
+
+      <MobileAppModal open={mobileAppOpen} onClose={() => setMobileAppOpen(false)} />
     </div>
   );
 };
