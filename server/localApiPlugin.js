@@ -2,11 +2,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { loadDotEnvFiles } from './loadEnv.js';
 import { cleanText, isValidStudentId, normalizeStudentId } from '../src/utils/roster.js';
+
+loadDotEnvFiles();
 import { checkStudentLocation } from '../src/utils/location.js';
 import { isValidPhotoUrl } from '../src/utils/imageUtils.js';
 import { DEFAULT_CLASS_LIST_NAME, DEFAULT_CLASS_STUDENTS } from '../src/data/defaultClassRoster.js';
 import { createCloudSyncAdapter } from './cloudSync.js';
+import {
+  createTelegramClient,
+  escapeTelegramHtml,
+  formatLeaveRequestTelegramMessage,
+  formatSessionOpenTelegramMessage,
+  formatSessionSummaryTelegramMessage,
+  maskBotToken,
+} from './telegramNotifier.js';
 
 const SESSION_COOKIE = 'attendflow_session';
 const STUDENT_SESSION_COOKIE = 'attendflow_student_session';
@@ -75,6 +86,7 @@ const defaultDb = () => ({
   leaveRequests: [],
   deviceLocks: {},
   deviceSecret: '',
+  telegramConfigs: {},
 });
 
 export function createAttendFlowStore(dbFilePath, { cloudEnv } = {}) {
@@ -208,8 +220,9 @@ const encodeWsCloseFrame = (code) => {
   return encodeWsFrame(0x08, payload);
 };
 
-export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
+export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = {}) {
   const store = createAttendFlowStore(dbFilePath, { cloudEnv });
+  const telegram = createTelegramClient({ fetchFn: telegramFetch });
   const wsClientsByUser = new Map(); // teacher userId -> Set<net.Socket>
   const wsClientsByStudent = new Map(); // normalized studentId -> Set<net.Socket>
 
@@ -646,6 +659,118 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
     return Array.isArray(session.roster_snapshot) ? session.roster_snapshot : null;
   };
 
+  // --- Telegram Class Group Bot Helpers ---
+  const getTeacherTelegramConfig = (teacherId) => {
+    if (!store.state.telegramConfigs) store.state.telegramConfigs = {};
+    const saved = store.state.telegramConfigs[teacherId] || {};
+    const envToken = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    const envChatId = String(process.env.TELEGRAM_CHAT_ID || '').trim();
+    const botToken = saved.bot_token !== undefined ? String(saved.bot_token) : envToken;
+    const chatId = saved.chat_id !== undefined ? String(saved.chat_id) : envChatId;
+
+    return {
+      enabled: saved.enabled !== undefined ? Boolean(saved.enabled) : Boolean(botToken && chatId),
+      bot_token: botToken,
+      bot_username: saved.bot_username || '',
+      chat_id: chatId,
+      chat_title: saved.chat_title || '',
+      public_base_url: saved.public_base_url || '',
+      auto_notify_open: saved.auto_notify_open !== false,
+      auto_notify_close: Boolean(saved.auto_notify_close),
+      include_absent_names: Boolean(saved.include_absent_names),
+      notify_leave_requests: Boolean(saved.notify_leave_requests),
+      last_sent_at: saved.last_sent_at || null,
+      last_error: saved.last_error || null,
+    };
+  };
+
+  const formatTelegramConfigPublic = (cfg) => ({
+    enabled: Boolean(cfg.enabled),
+    configured: Boolean(cfg.bot_token && cfg.chat_id),
+    has_bot_token: Boolean(cfg.bot_token),
+    bot_token_masked: maskBotToken(cfg.bot_token),
+    bot_username: cfg.bot_username || '',
+    chat_id: cfg.chat_id || '',
+    chat_title: cfg.chat_title || '',
+    public_base_url: cfg.public_base_url || '',
+    auto_notify_open: cfg.auto_notify_open !== false,
+    auto_notify_close: Boolean(cfg.auto_notify_close),
+    include_absent_names: Boolean(cfg.include_absent_names),
+    notify_leave_requests: Boolean(cfg.notify_leave_requests),
+    last_sent_at: cfg.last_sent_at || null,
+    last_error: cfg.last_error || null,
+  });
+
+  const resolveTelegramBaseUrl = (cfg, req, explicitOrigin) => {
+    const configuredUrl = String(cfg.public_base_url || explicitOrigin || '').trim().replace(/\/+$/, '');
+    if (configuredUrl) {
+      if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configuredUrl)) {
+        const lan = detectLanIpv4Addresses()[0]?.address;
+        if (lan) {
+          return configuredUrl.replace(/\/\/(localhost|127\.0\.0\.1)/i, `//${lan}`);
+        }
+      }
+      return configuredUrl;
+    }
+    const hostHeader = String(req?.headers?.host || '').trim();
+    if (!hostHeader) return '';
+    const proto = req?.headers?.['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+    if (/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(hostHeader)) {
+      const lan = detectLanIpv4Addresses()[0]?.address;
+      const portPart = hostHeader.includes(':') ? `:${hostHeader.split(':')[1]}` : '';
+      if (lan) return `${proto}://${lan}${portPart}`;
+    }
+    return `${proto}://${hostHeader}`;
+  };
+
+  const recordTelegramOutcome = (teacherId, { ok, errorMessage }) => {
+    if (!store.state.telegramConfigs) store.state.telegramConfigs = {};
+    const existing = store.state.telegramConfigs[teacherId] || {};
+    if (ok) {
+      existing.last_sent_at = new Date().toISOString();
+      existing.last_error = null;
+    } else {
+      existing.last_error = errorMessage || 'Telegram send failed';
+    }
+    store.state.telegramConfigs[teacherId] = existing;
+    store.save();
+  };
+
+  const dispatchSessionTelegramNotification = async (
+    teacherId,
+    session,
+    { kind = 'open', req, explicitOrigin } = {}
+  ) => {
+    const cfg = getTeacherTelegramConfig(teacherId);
+    if (!cfg.bot_token || !cfg.chat_id) {
+      throw new Error('Connect your Telegram Bot Token and Class Group Chat ID in Settings first.');
+    }
+    const baseUrl = resolveTelegramBaseUrl(cfg, req, explicitOrigin);
+    let msg;
+    if (kind === 'summary') {
+      const records = store.state.attendanceRecords.filter((r) => r.session_id === session.id);
+      const roster = resolveSessionRosterStudents(session) || [];
+      msg = formatSessionSummaryTelegramMessage(session, records, roster, {
+        includeAbsentNames: cfg.include_absent_names,
+      });
+    } else {
+      msg = formatSessionOpenTelegramMessage(session, { baseUrl });
+    }
+    try {
+      const sent = await telegram.sendHtmlMessage({
+        botToken: cfg.bot_token,
+        chatId: cfg.chat_id,
+        text: msg.text,
+        replyMarkup: msg.replyMarkup,
+      });
+      recordTelegramOutcome(teacherId, { ok: true });
+      return sent;
+    } catch (err) {
+      recordTelegramOutcome(teacherId, { ok: false, errorMessage: err.message });
+      throw err;
+    }
+  };
+
   const handleHttpRequest = async (req, res, next) => {
     const parsedUrl = new URL(req.url || '/', 'http://localhost');
     const pathname = parsedUrl.pathname;
@@ -998,6 +1123,23 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
         store.save();
         const formatted = formatLeaveRequestResponse(targetRequest);
         broadcastToUser(session.teacher_id, 'attendflow.leave_request.created', formatted);
+
+        const tgCfg = getTeacherTelegramConfig(session.teacher_id);
+        if (tgCfg.enabled && tgCfg.notify_leave_requests && tgCfg.bot_token && tgCfg.chat_id) {
+          const baseUrl = resolveTelegramBaseUrl(tgCfg, req, '');
+          const msg = formatLeaveRequestTelegramMessage(formatted, { baseUrl });
+          telegram
+            .sendHtmlMessage({
+              botToken: tgCfg.bot_token,
+              chatId: tgCfg.chat_id,
+              text: msg.text,
+            })
+            .then(() => recordTelegramOutcome(session.teacher_id, { ok: true }))
+            .catch((err) =>
+              recordTelegramOutcome(session.teacher_id, { ok: false, errorMessage: err.message })
+            );
+        }
+
         return sendJson(res, existing ? 200 : 201, formatted);
       }
 
@@ -1759,6 +1901,25 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
           count: formattedBatch.length,
           titles: formattedBatch.map((s) => s.title),
         });
+
+        const tgCfgBatch = getTeacherTelegramConfig(user.id);
+        if (
+          body.notify_telegram !== false &&
+          tgCfgBatch.enabled &&
+          tgCfgBatch.auto_notify_open &&
+          tgCfgBatch.bot_token &&
+          tgCfgBatch.chat_id
+        ) {
+          const openOnes = created.filter((s) => computePublicSessionStatus(s) === 'open');
+          for (const openSess of openOnes) {
+            dispatchSessionTelegramNotification(user.id, openSess, {
+              kind: 'open',
+              req,
+              explicitOrigin: body.share_origin,
+            }).catch(() => {});
+          }
+        }
+
         return sendJson(res, 201, formattedBatch);
       }
 
@@ -1837,7 +1998,33 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
             action: 'created',
             session: formattedSession,
           });
-          return sendJson(res, 201, formattedSession);
+
+          let telegramNotified = false;
+          const tgCfg = getTeacherTelegramConfig(user.id);
+          if (
+            body.notify_telegram !== false &&
+            tgCfg.enabled &&
+            tgCfg.auto_notify_open &&
+            tgCfg.bot_token &&
+            tgCfg.chat_id &&
+            computePublicSessionStatus(session) === 'open'
+          ) {
+            try {
+              await dispatchSessionTelegramNotification(user.id, session, {
+                kind: 'open',
+                req,
+                explicitOrigin: body.share_origin,
+              });
+              telegramNotified = true;
+            } catch {
+              telegramNotified = false;
+            }
+          }
+
+          return sendJson(res, 201, {
+            ...formattedSession,
+            telegram_notified: telegramNotified,
+          });
         }
       }
 
@@ -1867,6 +2054,7 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
         );
         if (!session) return sendError(res, 404, 'not_found', 'Session not found.');
         const body = await readJsonBody(req);
+        const wasClosed = session.status === 'closed';
         session.status = body.status === 'closed' ? 'closed' : 'active';
         store.save();
         const formattedStatusSess = formatSessionResponse(session);
@@ -1874,7 +2062,51 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
           action: 'status_changed',
           session: formattedStatusSess,
         });
+
+        const tgCfgClose = getTeacherTelegramConfig(user.id);
+        if (
+          !wasClosed &&
+          session.status === 'closed' &&
+          tgCfgClose.enabled &&
+          tgCfgClose.auto_notify_close &&
+          tgCfgClose.bot_token &&
+          tgCfgClose.chat_id
+        ) {
+          dispatchSessionTelegramNotification(user.id, session, {
+            kind: 'summary',
+            req,
+          }).catch(() => {});
+        }
+
         return sendJson(res, 200, formattedStatusSess);
+      }
+
+      const sessionNotifyTgMatch = pathname.match(
+        /^\/api\/v1\/attendflow\/sessions\/([^/]+)\/notify-telegram$/
+      );
+      if (sessionNotifyTgMatch && method === 'POST') {
+        const sessionId = decodeURIComponent(sessionNotifyTgMatch[1]);
+        const session = store.state.attendanceSessions.find(
+          (s) => s.id === sessionId && s.teacher_id === user.id
+        );
+        if (!session) return sendError(res, 404, 'not_found', 'Session not found.');
+        const body = await readJsonBody(req);
+        const kind = body.kind === 'summary' ? 'summary' : 'open';
+        try {
+          const sent = await dispatchSessionTelegramNotification(user.id, session, {
+            kind,
+            req,
+            explicitOrigin: body.share_origin,
+          });
+          return sendJson(res, 200, { sent: true, kind, ...sent });
+        } catch (err) {
+          return sendError(
+            res,
+            400,
+            'telegram_error',
+            err.message || 'Could not send message to Telegram.'
+          );
+        }
       }
 
       const sessionMarkAllMatch = pathname.match(
@@ -2269,6 +2501,191 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv } = {}) {
           ...result,
           status: store.getStorageStatus(),
         });
+      }
+
+      // --- TELEGRAM CLASS GROUP BOT ROUTES ---
+      if (pathname === '/api/v1/attendflow/telegram' && method === 'GET') {
+        return sendJson(res, 200, formatTelegramConfigPublic(getTeacherTelegramConfig(user.id)));
+      }
+
+      if (pathname === '/api/v1/attendflow/telegram' && method === 'PUT') {
+        const body = await readJsonBody(req);
+        const current = getTeacherTelegramConfig(user.id);
+
+        let nextToken = current.bot_token;
+        if (body.clear_bot_token) {
+          nextToken = '';
+        } else if (typeof body.bot_token === 'string' && body.bot_token.trim() !== '') {
+          nextToken = body.bot_token.trim();
+        }
+
+        let botUsername = current.bot_username;
+        if (nextToken && (nextToken !== current.bot_token || !botUsername)) {
+          try {
+            const info = await telegram.getBotInfo(nextToken);
+            botUsername = info.username || info.first_name || '';
+          } catch (err) {
+            return sendError(
+              res,
+              400,
+              'invalid_telegram_token',
+              `Telegram rejected this Bot Token: ${err.message}`
+            );
+          }
+        }
+        if (!nextToken) botUsername = '';
+
+        const nextChatId =
+          body.chat_id !== undefined ? String(body.chat_id || '').trim() : current.chat_id;
+
+        if (nextChatId && /^-?\d{1,5}$/.test(nextChatId)) {
+          return sendError(
+            res,
+            400,
+            'incomplete_chat_id',
+            `"${nextChatId}" is only a prefix, not a complete Telegram Group Chat ID (full IDs look like -1002345678901 or -4567890123). Click "Open Telegram & Pick Class Group" or "Detect My Telegram Group" to fill it automatically.`
+          );
+        }
+        const nextChatTitle =
+          body.chat_title !== undefined
+            ? cleanText(body.chat_title || '')
+            : current.chat_title;
+        const nextBaseUrl =
+          body.public_base_url !== undefined
+            ? String(body.public_base_url || '').trim().replace(/\/+$/, '')
+            : current.public_base_url;
+
+        if (!store.state.telegramConfigs) store.state.telegramConfigs = {};
+        store.state.telegramConfigs[user.id] = {
+          enabled:
+            body.enabled !== undefined
+              ? Boolean(body.enabled)
+              : Boolean(nextToken && nextChatId),
+          bot_token: nextToken,
+          bot_username: botUsername,
+          chat_id: nextChatId,
+          chat_title: nextChatTitle,
+          public_base_url: nextBaseUrl,
+          auto_notify_open:
+            body.auto_notify_open !== undefined
+              ? Boolean(body.auto_notify_open)
+              : current.auto_notify_open,
+          auto_notify_close:
+            body.auto_notify_close !== undefined
+              ? Boolean(body.auto_notify_close)
+              : current.auto_notify_close,
+          include_absent_names:
+            body.include_absent_names !== undefined
+              ? Boolean(body.include_absent_names)
+              : current.include_absent_names,
+          notify_leave_requests:
+            body.notify_leave_requests !== undefined
+              ? Boolean(body.notify_leave_requests)
+              : current.notify_leave_requests,
+          last_sent_at: current.last_sent_at,
+          last_error: null,
+        };
+        store.save();
+        return sendJson(
+          res,
+          200,
+          formatTelegramConfigPublic(getTeacherTelegramConfig(user.id))
+        );
+      }
+
+      if (pathname === '/api/v1/attendflow/telegram/detect-chats' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const current = getTeacherTelegramConfig(user.id);
+        const tokenToUse =
+          typeof body.bot_token === 'string' && body.bot_token.trim()
+            ? body.bot_token.trim()
+            : current.bot_token;
+
+        if (!tokenToUse) {
+          return sendError(
+            res,
+            400,
+            'missing_token',
+            'Paste your Telegram Bot Token from @BotFather first.'
+          );
+        }
+
+        try {
+          const [botInfo, chats] = await Promise.all([
+            telegram.getBotInfo(tokenToUse),
+            telegram.detectRecentChats(tokenToUse),
+          ]);
+          return sendJson(res, 200, {
+            bot: botInfo,
+            chats,
+          });
+        } catch (err) {
+          return sendError(
+            res,
+            400,
+            'telegram_error',
+            err.message || 'Could not detect chats from Telegram.'
+          );
+        }
+      }
+
+      if (pathname === '/api/v1/attendflow/telegram/test' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const current = getTeacherTelegramConfig(user.id);
+        const tokenToUse =
+          typeof body.bot_token === 'string' && body.bot_token.trim()
+            ? body.bot_token.trim()
+            : current.bot_token;
+        const chatIdToUse =
+          typeof body.chat_id === 'string' && body.chat_id.trim()
+            ? body.chat_id.trim()
+            : current.chat_id;
+
+        if (!tokenToUse || !chatIdToUse) {
+          return sendError(
+            res,
+            400,
+            'missing_telegram_config',
+            'Enter both your Telegram Bot Token and Class Group Chat ID first.'
+          );
+        }
+
+        const baseUrl = resolveTelegramBaseUrl(
+          { ...current, public_base_url: body.public_base_url ?? current.public_base_url },
+          req,
+          body.share_origin
+        );
+
+        try {
+          const botInfo = await telegram.getBotInfo(tokenToUse);
+          const sent = await telegram.sendHtmlMessage({
+            botToken: tokenToUse,
+            chatId: chatIdToUse,
+            text: [
+              `✅ <b>GICB Attendance Bot Connected!</b>`,
+              ``,
+              `🤖 <b>Bot:</b> @${escapeTelegramHtml(botInfo.username || botInfo.first_name)}`,
+              `🏫 New attendance sessions created by Admin will be announced in this group automatically.`,
+              ...(baseUrl
+                ? [`🔗 <b>Classmate Portal:</b> ${escapeTelegramHtml(`${baseUrl}/student`)}`]
+                : []),
+            ].join('\n'),
+          });
+          recordTelegramOutcome(user.id, { ok: true });
+          return sendJson(res, 200, {
+            ok: true,
+            bot: botInfo,
+            ...sent,
+          });
+        } catch (err) {
+          recordTelegramOutcome(user.id, { ok: false, errorMessage: err.message });
+          return sendError(
+            res,
+            400,
+            'telegram_error',
+            err.message || 'Telegram test message failed.'
+          );
+        }
       }
 
       if (pathname === '/api/v1/attendflow/attendance' && method === 'GET') {

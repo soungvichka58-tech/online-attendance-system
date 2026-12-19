@@ -1130,3 +1130,198 @@ test('enforces anti-proxy device lock, classmate leave request approval to Excus
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('auto-detects Telegram class group, auto-announces new open sessions, and posts attendance summaries', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'attendflow-telegram-test-'));
+  const dbFilePath = path.join(tmpDir, 'attendflow.json');
+
+  const sentMessages = [];
+  const fakeTelegramFetch = async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    if (url.endsWith('/getMe')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          result: { id: 998877, username: 'gicb_class_bot', first_name: 'GICB Class Bot' },
+        }),
+      };
+    }
+    if (url.endsWith('/getUpdates')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          result: [
+            {
+              update_id: 1,
+              message: {
+                chat: { id: -10055667788, title: 'GICB Year 3 Official Group', type: 'supergroup' },
+                text: '/start',
+              },
+            },
+          ],
+        }),
+      };
+    }
+    if (url.endsWith('/sendMessage')) {
+      sentMessages.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          result: { message_id: sentMessages.length, chat: { id: body.chat_id } },
+        }),
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      json: async () => ({ ok: false, description: 'Unknown Telegram method' }),
+    };
+  };
+
+  const callApi = async (api, method, url, { body, cookie = '' } = {}) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.headers = cookie ? { cookie } : {};
+    req.destroy = () => {};
+    let statusCode = 200;
+    const headers = {};
+    let rawBody = '';
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(v) {
+        statusCode = v;
+      },
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v;
+      },
+      end(chunk = '') {
+        rawBody += String(chunk);
+      },
+    };
+    const p = api.handleHttpRequest(req, res, () => {});
+    if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+    req.emit('end');
+    await p;
+    const setCookie = headers['set-cookie'];
+    const nextCookie = Array.isArray(setCookie)
+      ? setCookie.map((c) => c.split(';')[0]).join('; ')
+      : cookie;
+    return {
+      status: statusCode,
+      data: rawBody ? JSON.parse(rawBody) : null,
+      cookie: nextCookie,
+    };
+  };
+
+  try {
+    const api = createLocalApiHandler({
+      dbFilePath,
+      cloudEnv: {},
+      telegramFetch: fakeTelegramFetch,
+    });
+
+    const adminReg = await callApi(api, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Admin GICB', email: 'admin@gicb.edu.kh', password: 'password123' },
+    });
+    const adminCookie = adminReg.cookie;
+
+    // 1. Detect class Telegram group from @BotFather token
+    const detected = await callApi(api, 'POST', '/api/v1/attendflow/telegram/detect-chats', {
+      cookie: adminCookie,
+      body: { bot_token: '123456789:ABCDEF_test_secret_token_9876' },
+    });
+    assert.equal(detected.status, 200);
+    assert.equal(detected.data.bot.username, 'gicb_class_bot');
+    assert.equal(detected.data.chats.length, 1);
+    assert.equal(detected.data.chats[0].chat_id, '-10055667788');
+    assert.equal(detected.data.chats[0].title, 'GICB Year 3 Official Group');
+
+    // 2. Save Telegram configuration & verify Bot Token is masked on GET
+    const savedTg = await callApi(api, 'PUT', '/api/v1/attendflow/telegram', {
+      cookie: adminCookie,
+      body: {
+        enabled: true,
+        bot_token: '123456789:ABCDEF_test_secret_token_9876',
+        chat_id: '-10055667788',
+        chat_title: 'GICB Year 3 Official Group',
+        public_base_url: 'https://gicb-attendance.onrender.com',
+        auto_notify_open: true,
+        auto_notify_close: false,
+        include_absent_names: false,
+      },
+    });
+    assert.equal(savedTg.status, 200);
+    assert.equal(savedTg.data.configured, true);
+    assert.equal(savedTg.data.has_bot_token, true);
+    assert.equal(savedTg.data.bot_username, 'gicb_class_bot');
+    assert.equal(savedTg.data.bot_token_masked.includes('••••••••'), true);
+
+    // 3. Send test message
+    const testMsg = await callApi(api, 'POST', '/api/v1/attendflow/telegram/test', {
+      cookie: adminCookie,
+    });
+    assert.equal(testMsg.status, 200);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].chat_id, '-10055667788');
+    assert.equal(sentMessages[0].text.includes('GICB Attendance Bot Connected'), true);
+
+    // 4. Creating an open session automatically posts announcement + inline buttons to Telegram
+    const lists = await callApi(api, 'GET', '/api/v1/attendflow/lists', { cookie: adminCookie });
+    const listId = lists.data[0].id;
+    const now = Date.now();
+    const sess = await callApi(api, 'POST', '/api/v1/attendflow/sessions', {
+      cookie: adminCookie,
+      body: {
+        title: 'Computer Networks Lecture 5',
+        class_name: 'GICB',
+        opens_at: new Date(now - 60_000).toISOString(),
+        closes_at: new Date(now + 3600_000).toISOString(),
+        roster_list_id: listId,
+      },
+    });
+    assert.equal(sess.status, 201);
+    assert.equal(sess.data.telegram_notified, true);
+    assert.equal(sentMessages.length, 2);
+    assert.equal(sentMessages[1].text.includes('Computer Networks Lecture 5'), true);
+    assert.equal(
+      sentMessages[1].text.includes('https://gicb-attendance.onrender.com/student'),
+      true
+    );
+    assert.equal(Array.isArray(sentMessages[1].reply_markup.inline_keyboard), true);
+
+    // 5. Post session attendance summary to Telegram
+    await callApi(
+      api,
+      'POST',
+      `/api/v1/attendflow/sessions/${sess.data.id}/manual-check-in`,
+      {
+        cookie: adminCookie,
+        body: { student_id: 'E20240672', student_name: 'SOUNG VICHKA', status_type: 'present' },
+      }
+    );
+    const summaryRes = await callApi(
+      api,
+      'POST',
+      `/api/v1/attendflow/sessions/${sess.data.id}/notify-telegram`,
+      {
+        cookie: adminCookie,
+        body: { kind: 'summary' },
+      }
+    );
+    assert.equal(summaryRes.status, 200);
+    assert.equal(sentMessages.length, 3);
+    assert.equal(sentMessages[2].text.includes('Attendance Summary'), true);
+    assert.equal(sentMessages[2].text.includes('(1 / 32)'), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

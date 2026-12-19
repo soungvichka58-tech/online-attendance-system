@@ -46,6 +46,7 @@ export const mapSession = (s) => ({
   location: s.location ?? null,
   radiusMeters: s.radius_meters ?? null,
   attendanceCount: s.attendance_count ?? 0,
+  telegramNotified: Boolean(s.telegram_notified),
 });
 
 export const mapAttendance = (r) => ({
@@ -299,7 +300,14 @@ export const checkIn = async (
 
 // Create (no sessionId) or update a session. Dates are Date objects; rosterList is a saved
 // list or null; locationSettings comes from the location form.
-export async function saveSession({ sessionId, sessionData, rosterList, locationSettings }) {
+export async function saveSession({
+  sessionId,
+  sessionData,
+  rosterList,
+  locationSettings,
+  notifyTelegram,
+  shareOrigin,
+}) {
   const body = {
     title: sessionData.title || '',
     class_name: sessionData.className || '',
@@ -309,13 +317,21 @@ export async function saveSession({ sessionId, sessionData, rosterList, location
     late_after_minutes:
       Number(sessionData.lateAfterMinutes) > 0 ? Number(sessionData.lateAfterMinutes) : null,
     prevent_buddy_checkin: sessionData.preventBuddyCheckin !== false,
+    ...(notifyTelegram !== undefined ? { notify_telegram: Boolean(notifyTelegram) } : {}),
+    ...(shareOrigin ? { share_origin: shareOrigin } : {}),
     ...buildSessionRestrictions(rosterList, locationSettings),
   };
   const path = sessionId ? `${BASE}/sessions/${encodeURIComponent(sessionId)}` : `${BASE}/sessions`;
   return mapSession(await api(path, { method: sessionId ? 'PUT' : 'POST', body }));
 }
 
-export async function createSessionsBatch({ sessions, rosterList, locationSettings }) {
+export async function createSessionsBatch({
+  sessions,
+  rosterList,
+  locationSettings,
+  notifyTelegram,
+  shareOrigin,
+}) {
   const restrictions = buildSessionRestrictions(rosterList, locationSettings);
   const payload = sessions.map((s) => ({
     title: s.title || '',
@@ -329,7 +345,11 @@ export async function createSessionsBatch({ sessions, rosterList, locationSettin
   }));
   const created = await api(`${BASE}/sessions/batch`, {
     method: 'POST',
-    body: { sessions: payload },
+    body: {
+      sessions: payload,
+      ...(notifyTelegram !== undefined ? { notify_telegram: Boolean(notifyTelegram) } : {}),
+      ...(shareOrigin ? { share_origin: shareOrigin } : {}),
+    },
   });
   return created.map(mapSession);
 }
@@ -391,3 +411,86 @@ export const exportBackupData = () => api(`${BASE}/backup`);
 
 export const restoreBackupData = (backupPayload) =>
   api(`${BASE}/restore`, { method: 'POST', body: backupPayload });
+
+// Telegram Class Group Bot
+
+export const mapTelegramSettings = (cfg) => ({
+  enabled: Boolean(cfg?.enabled),
+  configured: Boolean(cfg?.configured),
+  hasBotToken: Boolean(cfg?.has_bot_token),
+  botTokenMasked: cfg?.bot_token_masked || '',
+  botUsername: cfg?.bot_username || '',
+  chatId: cfg?.chat_id || '',
+  chatTitle: cfg?.chat_title || '',
+  publicBaseUrl: cfg?.public_base_url || '',
+  autoNotifyOpen: cfg?.auto_notify_open !== false,
+  autoNotifyClose: Boolean(cfg?.auto_notify_close),
+  includeAbsentNames: Boolean(cfg?.include_absent_names),
+  notifyLeaveRequests: Boolean(cfg?.notify_leave_requests),
+  lastSentAt: toDate(cfg?.last_sent_at),
+  lastError: cfg?.last_error || null,
+});
+
+export const fetchTelegramSettings = async () =>
+  mapTelegramSettings(await api(`${BASE}/telegram`));
+
+export const saveTelegramSettings = async ({
+  enabled,
+  botToken,
+  clearBotToken,
+  chatId,
+  chatTitle,
+  publicBaseUrl,
+  autoNotifyOpen,
+  autoNotifyClose,
+  includeAbsentNames,
+  notifyLeaveRequests,
+}) => {
+  const body = {};
+  if (enabled !== undefined) body.enabled = Boolean(enabled);
+  if (botToken !== undefined && botToken !== '') body.bot_token = botToken;
+  if (clearBotToken) body.clear_bot_token = true;
+  if (chatId !== undefined) body.chat_id = chatId;
+  if (chatTitle !== undefined) body.chat_title = chatTitle;
+  if (publicBaseUrl !== undefined) body.public_base_url = publicBaseUrl;
+  if (autoNotifyOpen !== undefined) body.auto_notify_open = Boolean(autoNotifyOpen);
+  if (autoNotifyClose !== undefined) body.auto_notify_close = Boolean(autoNotifyClose);
+  if (includeAbsentNames !== undefined) body.include_absent_names = Boolean(includeAbsentNames);
+  if (notifyLeaveRequests !== undefined) body.notify_leave_requests = Boolean(notifyLeaveRequests);
+
+  return mapTelegramSettings(await api(`${BASE}/telegram`, { method: 'PUT', body }));
+};
+
+export const detectTelegramChats = async ({ botToken } = {}) =>
+  api(`${BASE}/telegram/detect-chats`, {
+    method: 'POST',
+    body: botToken ? { bot_token: botToken } : {},
+  });
+
+export const sendTelegramTestMessage = async ({
+  botToken,
+  chatId,
+  publicBaseUrl,
+  shareOrigin,
+} = {}) =>
+  api(`${BASE}/telegram/test`, {
+    method: 'POST',
+    body: {
+      ...(botToken ? { bot_token: botToken } : {}),
+      ...(chatId ? { chat_id: chatId } : {}),
+      ...(publicBaseUrl !== undefined ? { public_base_url: publicBaseUrl } : {}),
+      ...(shareOrigin ? { share_origin: shareOrigin } : {}),
+    },
+  });
+
+export const notifySessionOnTelegram = async (
+  sessionId,
+  { kind = 'open', shareOrigin = '' } = {}
+) =>
+  api(`${BASE}/sessions/${encodeURIComponent(sessionId)}/notify-telegram`, {
+    method: 'POST',
+    body: {
+      kind,
+      ...(shareOrigin ? { share_origin: shareOrigin } : {}),
+    },
+  });

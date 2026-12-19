@@ -13,6 +13,7 @@ import {
   Clock,
   Pencil,
   QrCode,
+  Send,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ import {
   fetchStudentList,
   manualCheckInStudent,
   markAllSessionStudentsPresent,
+  notifySessionOnTelegram,
   removeStudentAttendance,
   renameSession,
   saveSession,
@@ -79,6 +81,24 @@ const SessionDetails = () => {
   const [loadError, setLoadError] = useState('');
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
+  const [tgBusyKind, setTgBusyKind] = useState('');
+
+  const handleSendTelegram = async (kind) => {
+    if (tgBusyKind) return;
+    setTgBusyKind(kind);
+    try {
+      await notifySessionOnTelegram(sessionId, { kind, shareOrigin });
+      toast.success(
+        kind === 'summary'
+          ? 'Attendance summary posted to Telegram group!'
+          : 'Session announcement posted to Telegram group!'
+      );
+    } catch (err) {
+      toast.error(err.message || 'Connect your Telegram Bot in Settings first.');
+    } finally {
+      setTgBusyKind('');
+    }
+  };
 
   const fetchDetails = async () => {
     if (!user || !sessionId) return;
@@ -366,6 +386,28 @@ const SessionDetails = () => {
           >
             <QrCode className="w-4 h-4" />
             <span>Projector / QR</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={Boolean(tgBusyKind)}
+            onClick={() => handleSendTelegram('open')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-800 text-xs sm:text-sm font-semibold transition"
+            title="Post open session announcement & join code to Telegram Class Group"
+          >
+            <Send className="w-4 h-4 text-sky-600" />
+            <span>{tgBusyKind === 'open' ? 'Posting…' : 'Send to Telegram'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={Boolean(tgBusyKind)}
+            onClick={() => handleSendTelegram('summary')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs sm:text-sm font-semibold transition"
+            title="Post attendance summary (Present / Late / Excused / Absent) to Telegram"
+          >
+            <Send className="w-3.5 h-3.5 text-emerald-600" />
+            <span>{tgBusyKind === 'summary' ? 'Posting…' : 'Telegram Summary'}</span>
           </button>
 
           <button

@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   CalendarPlus,
   Copy,
@@ -10,9 +10,15 @@ import {
   PlusCircle,
   Layers,
   CalendarRange,
+  Send,
   ShieldCheck,
 } from 'lucide-react';
-import { createSessionsBatch, saveSession } from '../../api/attendflow';
+import {
+  createSessionsBatch,
+  fetchTelegramSettings,
+  notifySessionOnTelegram,
+  saveSession,
+} from '../../api/attendflow';
 import StudentListPicker from '../../components/StudentListPicker';
 import LocationRestriction from '../../components/LocationRestriction';
 import {
@@ -93,6 +99,18 @@ const CreateSession = () => {
   const [locationSettings, setLocationSettings] = useState(emptyLocationSettings);
   const [importing, setImporting] = useState(false);
   const [locating, setLocating] = useState(false);
+  const [telegramCfg, setTelegramCfg] = useState(null);
+  const [notifyTelegram, setNotifyTelegram] = useState(true);
+  const [sendingTg, setSendingTg] = useState(false);
+
+  useEffect(() => {
+    fetchTelegramSettings()
+      .then((cfg) => {
+        setTelegramCfg(cfg);
+        setNotifyTelegram(Boolean(cfg.enabled && cfg.autoNotifyOpen));
+      })
+      .catch(() => {});
+  }, []);
 
   const applyDurationPreset = (minutes) => {
     const start = new Date(opensAt);
@@ -176,6 +194,8 @@ const CreateSession = () => {
         const created = await saveSession({
           rosterList,
           locationSettings,
+          notifyTelegram,
+          shareOrigin,
           sessionData: {
             title: title.trim(),
             className: cleanClass,
@@ -187,11 +207,17 @@ const CreateSession = () => {
           },
         });
         setCreatedSessions([created]);
-        toast.success('Attendance session created!');
+        toast.success(
+          created.telegramNotified
+            ? 'Session created & posted to Telegram group!'
+            : 'Attendance session created!'
+        );
       } else {
         const createdList = await createSessionsBatch({
           rosterList,
           locationSettings,
+          notifyTelegram,
+          shareOrigin,
           sessions: plannedSessions.map((item) => ({
             title: item.title,
             className: cleanClass,
@@ -335,6 +361,31 @@ const CreateSession = () => {
                 <span>Student Form</span>
                 <ExternalLink className="w-4 h-4" />
               </a>
+              <button
+                type="button"
+                disabled={sendingTg}
+                onClick={async () => {
+                  setSendingTg(true);
+                  try {
+                    await notifySessionOnTelegram(first.id, { kind: 'open', shareOrigin });
+                    toast.success('Session posted to Telegram Class Group!');
+                  } catch (err) {
+                    toast.error(err.message || 'Connect Telegram Bot in Settings first.');
+                  } finally {
+                    setSendingTg(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-800 text-sm font-bold transition"
+              >
+                <Send className="w-4 h-4" />
+                <span>
+                  {sendingTg
+                    ? 'Sending…'
+                    : first.telegramNotified
+                    ? 'Sent to Telegram (Resend)'
+                    : 'Send to Telegram'}
+                </span>
+              </button>
             </>
           ) : (
             <>
@@ -660,6 +711,37 @@ const CreateSession = () => {
                 </p>
               </div>
             </label>
+
+            {telegramCfg?.configured && telegramCfg?.enabled ? (
+              <label className="flex items-start gap-3 p-3 rounded-xl border border-sky-200 bg-sky-50/70 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={notifyTelegram}
+                  onChange={(e) => setNotifyTelegram(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                />
+                <div className="text-xs">
+                  <span className="font-bold text-slate-800 inline-flex items-center gap-1.5">
+                    <Send className="w-3.5 h-3.5 text-sky-600" />
+                    Announce in Telegram Class Group
+                    {telegramCfg.chatTitle ? ` (${telegramCfg.chatTitle})` : ''}
+                  </span>
+                  <p className="text-slate-500 mt-0.5">
+                    Automatically posts the session name, 6-digit code, closing time, and check-in link to Telegram.
+                  </p>
+                </div>
+              </label>
+            ) : (
+              <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-dashed border-sky-200 bg-sky-50/40 text-xs">
+                <span className="text-slate-600 inline-flex items-center gap-1.5">
+                  <Send className="w-3.5 h-3.5 text-sky-600" />
+                  Want automatic alerts in your class Telegram group?
+                </span>
+                <Link to="/settings" className="font-bold text-sky-700 hover:underline shrink-0">
+                  Connect Bot →
+                </Link>
+              </div>
+            )}
           </div>
 
           <StudentListPicker

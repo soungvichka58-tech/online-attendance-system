@@ -138,6 +138,7 @@ const Dashboard = () => {
       const created = await saveSession({
         rosterList: defaultRoster,
         locationSettings: emptyLocationSettings(),
+        shareOrigin,
         sessionData: {
           title: '',
           className: defaultRoster?.name || 'My Class',
@@ -147,7 +148,11 @@ const Dashboard = () => {
           closesAt: oneHour,
         },
       });
-      toast.success(`Started "${created.title}" — ready to record!`);
+      toast.success(
+        created.telegramNotified
+          ? `Started "${created.title}" & posted to Telegram!`
+          : `Started "${created.title}" — ready to record!`
+      );
       navigate(`/sessions/${created.id}`);
     } catch (err) {
       toast.error(err.message || 'Could not start quick session.');

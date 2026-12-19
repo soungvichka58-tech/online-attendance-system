@@ -35,6 +35,7 @@ import { processProfileImageFile } from '../../utils/imageUtils';
 import { normalizeStudentId, sortStudents } from '../../utils/roster';
 import { DEFAULT_CLASS_STUDENTS } from '../../data/defaultClassRoster';
 import Avatar from '../../components/Avatar';
+import TelegramBotCard from '../../components/TelegramBotCard';
 import toast from 'react-hot-toast';
 
 const Settings = () => {
@@ -674,6 +675,9 @@ const Settings = () => {
           </div>
         </div>
       </div>
+
+      {/* Telegram Class Group Bot Integration */}
+      <TelegramBotCard />
     </div>
   );
 };

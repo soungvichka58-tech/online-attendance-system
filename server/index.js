@@ -11,10 +11,12 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadDotEnvFiles } from './loadEnv.js';
 import { createLocalApiHandler } from './localApiPlugin.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
+loadDotEnvFiles(ROOT_DIR);
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT_DIR, '.data'));
 const PORT = Number(process.env.PORT) || 3000;
