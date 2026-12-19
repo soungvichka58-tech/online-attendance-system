@@ -67,10 +67,23 @@ export const AuthProvider = ({ children }) => {
     return signedIn(session.user);
   };
 
-  const registerTeacher = async (name, email, password, totalExpectedStudents = 40) => {
+  const registerTeacher = async (
+    name,
+    email,
+    password,
+    totalExpectedStudents = 40,
+    inviteCode = ''
+  ) => {
     const session = await api('/api/v1/auth/register', {
       method: 'POST',
-      body: { full_name: name, email, password, account_type: 'worker', accept_terms: true },
+      body: {
+        full_name: name,
+        email,
+        password,
+        account_type: 'worker',
+        accept_terms: true,
+        ...(inviteCode ? { invite_code: inviteCode } : {}),
+      },
     });
     const next = toUser(session.user);
     setUser(next);

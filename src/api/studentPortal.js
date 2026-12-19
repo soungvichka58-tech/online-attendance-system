@@ -77,11 +77,13 @@ export const logoutStudentAccount = () =>
 export const updateStudentAccountProfile = async ({
   email,
   photoUrl,
+  currentPassword,
   newPassword,
 }) => {
   const body = {};
   if (email !== undefined) body.email = email;
   if (photoUrl !== undefined) body.photo_url = photoUrl;
+  if (currentPassword !== undefined) body.current_password = currentPassword;
   if (newPassword !== undefined) body.new_password = newPassword;
 
   const res = await api(`${BASE}/profile`, {

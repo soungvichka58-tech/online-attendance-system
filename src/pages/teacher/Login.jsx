@@ -9,6 +9,7 @@ import {
   QrCode,
   CalendarRange,
   FileSpreadsheet,
+  KeyRound,
   MapPin,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -45,6 +46,7 @@ const Login = () => {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
   const [expectedStudents, setExpectedStudents] = useState(32);
   const [acceptTerms, setAcceptTerms] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -82,7 +84,8 @@ const Login = () => {
           name.trim(),
           email.trim(),
           password,
-          Number(expectedStudents) || 32
+          Number(expectedStudents) || 32,
+          inviteCode.trim()
         );
         toast.success('Teacher account created! Welcome to GICB.');
       } else {
@@ -98,8 +101,10 @@ const Login = () => {
         toast.error('This email is already registered. Please sign in.');
       } else if (code === 'account_suspended') {
         toast.error('This account is suspended.');
-      } else if (code === 'rate_limited') {
-        toast.error('Too many attempts. Please wait a few minutes and try again.');
+      } else if (code === 'rate_limited' || code === 'too_many_attempts') {
+        toast.error('Too many login attempts. Please wait 15 minutes and try again.');
+      } else if (code === 'registration_locked') {
+        toast.error('Admin registration is locked. Enter a valid Admin Invite Code.');
       } else {
         toast.error(err.message || 'Authentication failed.');
       }
@@ -286,6 +291,24 @@ const Login = () => {
                 />
               </div>
             </div>
+
+            {isRegistering && (
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                  Admin Invite Code <span className="text-slate-400 font-normal">(Required after 1st Admin)</span>
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="password"
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value)}
+                    placeholder="Leave blank only for initial setup"
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none"
+                  />
+                </div>
+              </div>
+            )}
 
             {isRegistering && (
               <label className="flex items-start gap-2 text-xs text-slate-600 cursor-pointer">

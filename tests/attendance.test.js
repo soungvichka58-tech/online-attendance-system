@@ -19,6 +19,20 @@ const header = ['Student ID', 'Full Name'];
 const classroom = { requiresLocation: true, latitude: 11.5564, longitude: 104.9282, radiusMeters: 100 };
 const position = (latitude, longitude, accuracy = 5) => ({ coords: { latitude, longitude, accuracy } });
 
+const buildTestHeaders = (cookie = '', extraHeaders = {}) => {
+  const out = {};
+  if (cookie) {
+    out.cookie = cookie;
+    for (const part of String(cookie).split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0 && part.slice(0, idx).trim() === 'csrf_token') {
+        out['x-csrf-token'] = decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+  }
+  return { ...out, ...extraHeaders };
+};
+
 test('imports reordered headers, normalizes IDs, preserves leading zeros and Unicode names', () => {
   const students = parseRosterRows([[], ['Full Name', 'Student ID'], ['  សុខ   ដារ៉ា ', '  ab_01 '], [], ['Jane Doe', '00123']]);
   assert.deepEqual(students, [{ studentId: 'AB_01', studentName: 'សុខ ដារ៉ា' }, { studentId: '00123', studentName: 'Jane Doe' }]);
@@ -283,7 +297,7 @@ test('local API handles auth, rosters, sessions, public check-in, and persistenc
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
-    req.headers = cookie ? { cookie } : {};
+    req.headers = buildTestHeaders(cookie);
     req.destroy = () => {};
 
     let statusCode = 200;
@@ -524,7 +538,7 @@ test('supports 6-char join codes, auto-late, excused status, list editing, and b
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
-    req.headers = cookie ? { cookie } : {};
+    req.headers = buildTestHeaders(cookie);
     req.destroy = () => {};
     let statusCode = 200;
     const headers = {};
@@ -678,7 +692,7 @@ test('supports admin profile photos and classmate photo lookup and upload on che
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
-    req.headers = cookie ? { cookie } : {};
+    req.headers = buildTestHeaders(cookie);
     req.destroy = () => {};
     let statusCode = 200;
     const headers = {};
@@ -799,7 +813,7 @@ test('provisions 32 classmate accounts with ID password, Gmail linking, session 
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
-    req.headers = cookie ? { cookie } : {};
+    req.headers = buildTestHeaders(cookie);
     req.destroy = () => {};
     let statusCode = 200;
     const headers = {};
@@ -850,10 +864,10 @@ test('provisions 32 classmate accounts with ID password, Gmail linking, session 
     assert.equal(loginById.data.student.student_name, 'SOUNG VICHKA');
     const studentCookie = loginById.cookie;
 
-    // 2. Classmate sets their new Gmail address, then logs in using their new Gmail!
+    // 2. Classmate sets their new Gmail address (with current password verification), then logs in using their new Gmail!
     const updatedGmail = await callApi(api, 'PUT', '/api/v1/student/profile', {
       cookie: studentCookie,
-      body: { email: 'soungvichka58@gmail.com' },
+      body: { email: 'soungvichka58@gmail.com', current_password: 'e20240672' },
     });
     assert.equal(updatedGmail.status, 200);
     assert.equal(updatedGmail.data.email, 'soungvichka58@gmail.com');
@@ -951,7 +965,7 @@ test('enforces anti-proxy device lock, classmate leave request approval to Excus
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
-    req.headers = cookie ? { cookie } : {};
+    req.headers = buildTestHeaders(cookie);
     req.destroy = () => {};
     let statusCode = 200;
     const headers = {};
@@ -1188,7 +1202,7 @@ test('auto-detects Telegram class group, auto-announces new open sessions, and p
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
-    req.headers = cookie ? { cookie } : {};
+    req.headers = buildTestHeaders(cookie);
     req.destroy = () => {};
     let statusCode = 200;
     const headers = {};
@@ -1321,6 +1335,167 @@ test('auto-detects Telegram class group, auto-announces new open sessions, and p
     assert.equal(sentMessages.length, 3);
     assert.equal(sentMessages[2].text.includes('Attendance Summary'), true);
     assert.equal(sentMessages[2].text.includes('(1 / 32)'), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('enforces CSRF tokens, login rate limiting, admin registration lock, and student password verification', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'attendflow-security-test-'));
+  const dbFilePath = path.join(tmpDir, 'attendflow.json');
+
+  const callSecApi = async (
+    api,
+    method,
+    url,
+    { body, cookie = '', omitCsrf = false, customHeaders = {} } = {}
+  ) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    const baseHeaders = buildTestHeaders(cookie, customHeaders);
+    if (omitCsrf) delete baseHeaders['x-csrf-token'];
+    req.headers = baseHeaders;
+    req.destroy = () => {};
+    let statusCode = 200;
+    const headers = {};
+    let rawBody = '';
+    const res = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(v) {
+        statusCode = v;
+      },
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v;
+      },
+      end(chunk = '') {
+        rawBody += String(chunk);
+      },
+    };
+    const p = api.handleHttpRequest(req, res, () => {});
+    if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+    req.emit('end');
+    await p;
+    const setCookie = headers['set-cookie'];
+    const nextCookie = Array.isArray(setCookie)
+      ? setCookie.map((c) => c.split(';')[0]).join('; ')
+      : cookie;
+    return {
+      status: statusCode,
+      data: rawBody ? JSON.parse(rawBody) : null,
+      cookie: nextCookie,
+    };
+  };
+
+  try {
+    const api = createLocalApiHandler({
+      dbFilePath,
+      cloudEnv: {},
+      adminInviteCode: 'GICB-INVITE-2026',
+    });
+
+    // 1. First Admin registers without needing invite code
+    const firstAdmin = await callSecApi(api, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Primary Admin', email: 'admin1@gicb.edu.kh', password: 'password123' },
+    });
+    assert.equal(firstAdmin.status, 201);
+
+    // 2. Second public Admin registration is locked without valid invite_code
+    const blockedSecond = await callSecApi(api, 'POST', '/api/v1/auth/register', {
+      body: { full_name: 'Intruder', email: 'hacker@gicb.edu.kh', password: 'password123' },
+    });
+    assert.equal(blockedSecond.status, 403);
+    assert.equal(blockedSecond.data.error.code, 'registration_locked');
+
+    // Valid invite_code allows authorized co-admin registration
+    const validCoAdmin = await callSecApi(api, 'POST', '/api/v1/auth/register', {
+      body: {
+        full_name: 'Co-Admin',
+        email: 'admin2@gicb.edu.kh',
+        password: 'password123',
+        invite_code: 'GICB-INVITE-2026',
+      },
+    });
+    assert.equal(validCoAdmin.status, 201);
+
+    // 3. CSRF enforcement on authenticated state-changing requests
+    const missingCsrf = await callSecApi(api, 'PUT', '/api/v1/attendflow/profile', {
+      cookie: firstAdmin.cookie,
+      omitCsrf: true,
+      body: { display_name: 'Forged Name' },
+    });
+    assert.equal(missingCsrf.status, 403);
+    assert.equal(missingCsrf.data.error.code, 'csrf_invalid');
+
+    const mismatchedCsrf = await callSecApi(api, 'PUT', '/api/v1/attendflow/profile', {
+      cookie: firstAdmin.cookie,
+      customHeaders: { 'x-csrf-token': 'wrong_token_value' },
+      body: { display_name: 'Forged Name' },
+    });
+    assert.equal(mismatchedCsrf.status, 403);
+    assert.equal(mismatchedCsrf.data.error.code, 'csrf_invalid');
+
+    const validCsrf = await callSecApi(api, 'PUT', '/api/v1/attendflow/profile', {
+      cookie: firstAdmin.cookie,
+      body: { display_name: 'Verified Admin' },
+    });
+    assert.equal(validCsrf.status, 200);
+    assert.equal(validCsrf.data.display_name, 'Verified Admin');
+
+    // 4. Student profile requires current_password and strong 8+ char password != Student ID
+    const stLogin = await callSecApi(api, 'POST', '/api/v1/student/auth/login', {
+      body: { login_id: 'E20240672', password: 'E20240672' },
+    });
+    assert.equal(stLogin.status, 200);
+
+    const noCurrentPw = await callSecApi(api, 'PUT', '/api/v1/student/profile', {
+      cookie: stLogin.cookie,
+      body: { email: 'vichka@gmail.com' },
+    });
+    assert.equal(noCurrentPw.status, 401);
+    assert.equal(noCurrentPw.data.error.code, 'invalid_current_password');
+
+    const sameAsIdPw = await callSecApi(api, 'PUT', '/api/v1/student/profile', {
+      cookie: stLogin.cookie,
+      body: { current_password: 'E20240672', new_password: 'E20240672' },
+    });
+    assert.equal(sameAsIdPw.status, 400);
+    assert.equal(sameAsIdPw.data.error.code, 'weak_password');
+
+    const shortPw = await callSecApi(api, 'PUT', '/api/v1/student/profile', {
+      cookie: stLogin.cookie,
+      body: { current_password: 'E20240672', new_password: 'short1' },
+    });
+    assert.equal(shortPw.status, 400);
+    assert.equal(shortPw.data.error.code, 'weak_password');
+
+    const strongPw = await callSecApi(api, 'PUT', '/api/v1/student/profile', {
+      cookie: stLogin.cookie,
+      body: {
+        current_password: 'E20240672',
+        email: 'vichka@gmail.com',
+        new_password: 'StrongPassword2026!',
+      },
+    });
+    assert.equal(strongPw.status, 200);
+    assert.equal(strongPw.data.has_custom_password, true);
+
+    // 5. Brute-force login rate limit blocks 6th attempt from an IP with 429
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const res = await callSecApi(api, 'POST', '/api/v1/auth/login', {
+        customHeaders: { 'x-forwarded-for': '203.0.113.99' },
+        body: { email: 'admin1@gicb.edu.kh', password: 'wrongpassword' },
+      });
+      assert.equal(res.status, 401);
+    }
+    const sixthAttempt = await callSecApi(api, 'POST', '/api/v1/auth/login', {
+      customHeaders: { 'x-forwarded-for': '203.0.113.99' },
+      body: { email: 'admin1@gicb.edu.kh', password: 'password123' },
+    });
+    assert.equal(sixthAttempt.status, 429);
+    assert.equal(sixthAttempt.data.error.code, 'too_many_attempts');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

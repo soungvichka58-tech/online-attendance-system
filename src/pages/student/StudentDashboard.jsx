@@ -131,6 +131,7 @@ const StudentDashboard = () => {
 
   // Profile & Gmail form state
   const [emailInput, setEmailInput] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const photoFileRef = useRef(null);
@@ -554,8 +555,16 @@ const StudentDashboard = () => {
       toast.error('Please enter a valid Gmail address (e.g. yourname@gmail.com).');
       return;
     }
-    if (newPassword && newPassword.length < 4) {
-      toast.error('New password must be at least 4 characters.');
+    if (!currentPassword.trim()) {
+      toast.error('Please enter your current password to confirm changes.');
+      return;
+    }
+    if (
+      newPassword &&
+      (newPassword.length < 8 ||
+        newPassword.trim().toUpperCase() === String(student?.studentId || '').toUpperCase())
+    ) {
+      toast.error('New password must be at least 8 characters and different from your Student ID.');
       return;
     }
 
@@ -563,8 +572,10 @@ const StudentDashboard = () => {
     try {
       await updateProfile({
         email: cleanEmail,
+        currentPassword,
         ...(newPassword ? { newPassword } : {}),
       });
+      setCurrentPassword('');
       setNewPassword('');
       toast.success('Account settings updated!');
     } catch (err) {
@@ -921,7 +932,31 @@ const StudentDashboard = () => {
 
               <div>
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                  New Password (Recommended)
+                  Current Password <span className="text-rose-500">*</span>
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder={
+                      student.hasCustomPassword
+                        ? 'Enter your current password'
+                        : `Default: your Student ID (${student.studentId})`
+                    }
+                    className="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-200 text-sm font-semibold text-slate-900 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 outline-none"
+                  />
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  Required to protect your Gmail and password from unauthorized changes.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                  New Password (Recommended · 8+ characters, not your Student ID)
                 </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
@@ -929,11 +964,7 @@ const StudentDashboard = () => {
                     type="password"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder={
-                      student.hasCustomPassword
-                        ? 'Leave blank to keep your current password'
-                        : `Currently your Student ID (${student.studentId})`
-                    }
+                    placeholder="At least 8 characters (leave blank to keep current)"
                     className="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-200 text-sm font-semibold text-slate-900 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 outline-none"
                   />
                 </div>

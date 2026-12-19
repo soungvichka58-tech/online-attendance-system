@@ -220,11 +220,41 @@ const encodeWsCloseFrame = (code) => {
   return encodeWsFrame(0x08, payload);
 };
 
-export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = {}) {
+export function createLocalApiHandler({
+  dbFilePath,
+  cloudEnv,
+  telegramFetch,
+  adminInviteCode,
+} = {}) {
   const store = createAttendFlowStore(dbFilePath, { cloudEnv });
   const telegram = createTelegramClient({ fetchFn: telegramFetch });
   const wsClientsByUser = new Map(); // teacher userId -> Set<net.Socket>
   const wsClientsByStudent = new Map(); // normalized studentId -> Set<net.Socket>
+
+  // Rate-limiter for login & registration endpoints
+  const loginAttempts = new Map(); // key -> { count, resetAt }
+
+  const checkRateLimit = (key, maxAttempts = 5, windowMs = 15 * 60 * 1000) => {
+    const now = Date.now();
+    // Periodic cleanup so memory never grows unbounded
+    if (loginAttempts.size > 5000) {
+      for (const [k, v] of loginAttempts.entries()) {
+        if (now > v.resetAt) loginAttempts.delete(k);
+      }
+    }
+    const entry = loginAttempts.get(key);
+    if (!entry || now > entry.resetAt) {
+      loginAttempts.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= maxAttempts;
+  };
+
+  const getClientIp = (req) =>
+    String(req.headers?.['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
+      .split(',')[0]
+      .trim() || 'local';
 
   const writeFrameToSocketSet = (sockets, frame) => {
     if (!sockets || sockets.size === 0) return;
@@ -292,10 +322,23 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = 
       delete store.state.sessionsByToken[token];
       store.save();
     }
-    res.setHeader('Set-Cookie', [
+    const headersToSet = [
       `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
-      `${CSRF_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`,
-    ]);
+    ];
+    if (!cookies[STUDENT_SESSION_COOKIE]) {
+      headersToSet.push(`${CSRF_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`);
+    }
+    res.setHeader('Set-Cookie', headersToSet);
+  };
+
+  const ensureCsrfCookie = (req, res) => {
+    const cookies = parseCookies(req.headers.cookie);
+    if (!cookies[CSRF_COOKIE]) {
+      const csrfToken = crypto.randomBytes(16).toString('hex');
+      res.setHeader('Set-Cookie', [
+        `${CSRF_COOKIE}=${encodeURIComponent(csrfToken)}; Path=/; SameSite=Lax; Max-Age=2592000`,
+      ]);
+    }
   };
 
   const sendJson = (res, status, data) => {
@@ -782,10 +825,43 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = 
     const method = (req.method || 'GET').toUpperCase();
 
     try {
+      // Enforce CSRF double-submit token on authenticated state-changing requests
+      const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+      const CSRF_EXEMPT = new Set([
+        '/api/v1/auth/login',
+        '/api/v1/auth/register',
+        '/api/v1/student/auth/login',
+      ]);
+
+      if (
+        UNSAFE_METHODS.has(method) &&
+        !CSRF_EXEMPT.has(pathname) &&
+        !pathname.startsWith('/api/v1/attendflow/public/')
+      ) {
+        const cookies = parseCookies(req.headers.cookie);
+        const cookieToken = String(cookies[CSRF_COOKIE] || '');
+        const headerToken = String(req.headers['x-csrf-token'] || '');
+        const bufA = Buffer.from(cookieToken);
+        const bufB = Buffer.from(headerToken);
+        const csrfValid =
+          bufA.length > 0 &&
+          bufA.length === bufB.length &&
+          crypto.timingSafeEqual(bufA, bufB);
+        if (!csrfValid) {
+          return sendError(
+            res,
+            403,
+            'csrf_invalid',
+            'Invalid or missing CSRF security token.'
+          );
+        }
+      }
+
       // --- AUTH ROUTES ---
       if (pathname === '/api/v1/auth/me' && method === 'GET') {
         const user = getAuthenticatedUser(req);
         if (!user) return sendError(res, 401, 'unauthorized', 'Not signed in.');
+        ensureCsrfCookie(req, res);
         return sendJson(res, 200, { id: user.id, email: user.email, full_name: user.full_name });
       }
 
@@ -798,7 +874,27 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = 
       }
 
       if (pathname === '/api/v1/auth/register' && method === 'POST') {
+        const clientIp = getClientIp(req);
+        if (!checkRateLimit(`${pathname}:${clientIp}`)) {
+          return sendError(
+            res,
+            429,
+            'too_many_attempts',
+            'Too many login attempts. Please wait 15 minutes.'
+          );
+        }
+
         const body = await readJsonBody(req);
+        const inviteRequired = String(
+          adminInviteCode !== undefined ? adminInviteCode : process.env.ADMIN_INVITE_CODE || ''
+        ).trim();
+        const hasExistingAdmin = store.state.users.length > 0;
+
+        // Block public signups after the first admin is created unless invite code matches
+        if (hasExistingAdmin && (!inviteRequired || body.invite_code !== inviteRequired)) {
+          return sendError(res, 403, 'registration_locked', 'Admin registration is locked.');
+        }
+
         const email = String(body.email || '').trim().toLowerCase();
         const fullName = cleanText(body.full_name || '');
         const password = String(body.password || '');
@@ -835,6 +931,16 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = 
       }
 
       if (pathname === '/api/v1/auth/login' && method === 'POST') {
+        const clientIp = getClientIp(req);
+        if (!checkRateLimit(`${pathname}:${clientIp}`)) {
+          return sendError(
+            res,
+            429,
+            'too_many_attempts',
+            'Too many login attempts. Please wait 15 minutes.'
+          );
+        }
+
         const body = await readJsonBody(req);
         const email = String(body.email || '').trim().toLowerCase();
         const password = String(body.password || '');
@@ -858,13 +964,27 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = 
       if (pathname === '/api/v1/student/auth/me' && method === 'GET') {
         const studentAcc = getAuthenticatedStudent(req);
         if (!studentAcc) return sendError(res, 401, 'unauthorized', 'Not signed in as a student.');
+        ensureCsrfCookie(req, res);
         return sendJson(res, 200, formatStudentAccountPublic(studentAcc));
       }
 
       if (pathname === '/api/v1/student/auth/login' && method === 'POST') {
+        const clientIp = getClientIp(req);
         const body = await readJsonBody(req);
         const rawLogin = String(body.login_id || body.email || body.student_id || '').trim();
         const rawPassword = String(body.password || '');
+
+        // Key per IP + login target so 5 brute-force attempts lock out that target,
+        // while 32 classmates on the same classroom Wi-Fi can still sign into their own IDs
+        const targetKey = normalizeStudentId(rawLogin) || rawLogin.toLowerCase() || 'anon';
+        if (!checkRateLimit(`${pathname}:${clientIp}:${targetKey}`)) {
+          return sendError(
+            res,
+            429,
+            'too_many_attempts',
+            'Too many login attempts. Please wait 15 minutes.'
+          );
+        }
 
         if (!rawLogin || !rawPassword) {
           return sendError(res, 400, 'missing_credentials', 'Enter your Student ID (or Gmail) and password.');
@@ -913,6 +1033,23 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = 
 
         const body = await readJsonBody(req);
 
+        // Require current password before changing email or password
+        if (body.email !== undefined || body.new_password !== undefined) {
+          const currentPw = String(body.current_password || '');
+          const validCurrent = studentAcc.custom_password_hash
+            ? verifyPassword(currentPw, studentAcc.custom_password_hash)
+            : normalizeStudentId(currentPw) === studentAcc.student_id;
+
+          if (!validCurrent) {
+            return sendError(
+              res,
+              401,
+              'invalid_current_password',
+              'Current password is incorrect.'
+            );
+          }
+        }
+
         if (body.email !== undefined) {
           const nextEmail = String(body.email || '').trim().toLowerCase();
           if (nextEmail) {
@@ -942,8 +1079,13 @@ export function createLocalApiHandler({ dbFilePath, cloudEnv, telegramFetch } = 
 
         if (body.new_password !== undefined && String(body.new_password).trim() !== '') {
           const nextPw = String(body.new_password);
-          if (nextPw.length < 4) {
-            return sendError(res, 400, 'weak_password', 'Password must be at least 4 characters.');
+          if (nextPw.length < 8 || normalizeStudentId(nextPw) === studentAcc.student_id) {
+            return sendError(
+              res,
+              400,
+              'weak_password',
+              'New password must be at least 8 characters and different from your Student ID.'
+            );
           }
           studentAcc.custom_password_hash = hashPassword(nextPw);
         }
